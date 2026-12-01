@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.4.6 |
+| **Version** | 1.4.7 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -527,6 +527,17 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.4.7
+- If a windowless Chromium prewarm is already running at login (Omarchy's
+  `omarchy-browser-prewarm.service` starts the default browser with
+  `--no-startup-window --keep-alive-for-test` two seconds after Hyprland),
+  that singleton is stopped when it has no windows, the pre-logout session
+  snapshots are installed, and profiles start one at a time. Previously the
+  prewarm caused snapshot install to be skipped and both profiles to be
+  launched at once, so one profile came back and the other got a New Tab.
+- Deferred Chrome profile launches are staggered by `browser_settle_seconds`
+  so two `--profile-directory` starts cannot race for the singleton.
 
 ### 1.4.6
 - If an app crashes and its windows disappear, those windows stay in the

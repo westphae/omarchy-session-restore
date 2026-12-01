@@ -1008,5 +1008,151 @@ class RestoreGlitchTests(unittest.TestCase):
         self.assertTrue(r3._claim_ntp_standin(d3, [r3._match_client(c) for c in one]))
 
 
+    def test_deferred_profiles_launch_one_at_a_time(self):
+        r = bare_restorer([])
+        r.cfg = {"browser_settle_seconds": 4}
+        launched = []
+        r.launch = lambda argv, ws, launched=launched: launched.append((argv[-1], ws)) or True
+        now = time.time()
+        first = {"kind": "browser", "class": "google-chrome", "profile": "Default",
+                 "remaining": [{"title": "Mail"}], "windows": [{"title": "Mail"}],
+                 "needs_launch": ["/opt/google/chrome/chrome", "--profile-directory=Default"],
+                 "defer_launch_after": 0, "launch_ws": "2"}
+        second = {"kind": "browser", "class": "google-chrome", "profile": "Profile 1",
+                  "remaining": [{"title": "YouTube"}], "windows": [{"title": "YouTube"}],
+                  "needs_launch": ["/opt/google/chrome/chrome", "--profile-directory=Profile 1"],
+                  "defer_launch_after": 0, "launch_ws": "1"}
+        r.pending = [first, second]
+        r._launch_deferred_profiles()
+        self.assertEqual(launched, [("--profile-directory=Default", "2")])
+        self.assertIsNone(first.get("needs_launch"))
+        self.assertEqual(second["needs_launch"][-1], "--profile-directory=Profile 1")
+        self.assertGreaterEqual(second["defer_launch_after"], now + 3)
+        r._launch_deferred_profiles()
+        self.assertEqual(launched, [("--profile-directory=Default", "2")])
+        second["defer_launch_after"] = 0
+        r._launch_deferred_profiles()
+        self.assertEqual(launched, [("--profile-directory=Default", "2"),
+                                    ("--profile-directory=Profile 1", "1")])
+        self.assertIsNone(second.get("needs_launch"))
+
+
+class ChromePrewarmTests(unittest.TestCase):
+    """1.4.7: windowless prewarm must not block snapshot install."""
+
+    def test_prewarm_argv(self):
+        self.assertTrue(m.chromium_is_prewarm_argv(
+            ["/opt/google/chrome/chrome", "--no-startup-window", "--keep-alive-for-test"]))
+        self.assertTrue(m.chromium_is_prewarm_argv(["chrome", "--no-startup-window=true"]))
+        self.assertFalse(m.chromium_is_prewarm_argv(
+            ["/opt/google/chrome/chrome", "--profile-directory=Default"]))
+        self.assertFalse(m.chromium_is_prewarm_argv([]))
+
+    def test_release_leaves_open_windows_alone(self):
+        killed = []
+        orig = (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients,
+                m.os.kill, m.chromium_user_data)
+        m.chromium_browser_main_pids = lambda: [2640]
+        m.cmdline = lambda pid: ["/opt/google/chrome/chrome", "--user-data-dir=/tmp/ud",
+                                 "--no-startup-window", "--keep-alive-for-test"]
+        m.chromium_visible_clients = lambda: [{"class": "google-chrome", "title": "Mail"}]
+        m.os.kill = lambda pid, sig, killed=killed: killed.append((pid, sig))
+        m.chromium_user_data = lambda *a, **k: "/tmp/ud"
+        try:
+            self.assertEqual(m.release_chromium_prewarm("/tmp/ud"), "windows-open")
+            self.assertEqual(killed, [])
+        finally:
+            (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients,
+             m.os.kill, m.chromium_user_data) = orig
+
+    def test_release_does_not_guess_when_hyprland_is_unavailable(self):
+        killed = []
+        orig = (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients, m.os.kill)
+        m.chromium_browser_main_pids = lambda: [9]
+        m.cmdline = lambda pid: ["/opt/google/chrome/chrome", "--keep-alive-for-test"]
+        m.chromium_visible_clients = lambda: None
+        m.os.kill = lambda pid, sig, killed=killed: killed.append((pid, sig))
+        try:
+            self.assertEqual(m.release_chromium_prewarm(), "unknown-windows")
+            self.assertEqual(killed, [])
+        finally:
+            m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients, m.os.kill = orig
+
+    def test_release_stops_a_windowless_prewarm(self):
+        killed = []
+        live = {11}
+
+        def fake_kill(pid, sig, killed=killed, live=live):
+            if sig == 0:
+                if pid not in live:
+                    raise ProcessLookupError()
+                return
+            killed.append((pid, sig))
+            live.discard(pid)
+
+        orig = (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients,
+                m.os.kill, m.chromium_user_data)
+        m.chromium_browser_main_pids = lambda: [11]
+        m.cmdline = lambda pid: ["/opt/google/chrome/chrome", "--user-data-dir=/tmp/ud",
+                                 "--no-startup-window", "--keep-alive-for-test"]
+        m.chromium_visible_clients = lambda: []
+        m.os.kill = fake_kill
+        m.chromium_user_data = lambda *a, **k: "/tmp/ud"
+        try:
+            self.assertEqual(m.release_chromium_prewarm("/tmp/ud"), "stopped")
+            self.assertEqual(killed, [(11, m.signal.SIGTERM)])
+        finally:
+            (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients,
+             m.os.kill, m.chromium_user_data) = orig
+
+    def test_release_ignores_a_normal_browser_without_prewarm_flags(self):
+        killed = []
+        orig = (m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients, m.os.kill)
+        m.chromium_browser_main_pids = lambda: [22]
+        m.cmdline = lambda pid: ["/opt/google/chrome/chrome", "--profile-directory=Default"]
+        m.chromium_visible_clients = lambda: []
+        m.os.kill = lambda pid, sig, killed=killed: killed.append((pid, sig))
+        try:
+            self.assertEqual(m.release_chromium_prewarm(), "no-prewarm")
+            self.assertEqual(killed, [])
+        finally:
+            m.chromium_browser_main_pids, m.cmdline, m.chromium_visible_clients, m.os.kill = orig
+
+    def test_preinstall_installs_snapshots_after_stopping_prewarm(self):
+        tmp = __import__("tempfile").mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        ud = tmp
+        import os, json
+        os.makedirs(os.path.join(ud, "Default", "Sessions"), exist_ok=True)
+        with open(os.path.join(ud, "Default", "Preferences"), "w") as f:
+            json.dump({"profile": {"exit_type": "SessionEnded", "exited_cleanly": True}}, f)
+        src = m.chrome_sidecar_dir(ud, "Default")
+        os.makedirs(src, exist_ok=True)
+        Snss().window(1, [tab(11, ("https://a.example/", "Mail"))]).write(os.path.join(src, "Session"))
+        Snss().window(1, [tab(11, ("https://a.example/", "Mail"))]).write(os.path.join(src, "Tabs"))
+
+        sess = {"items": [{"kind": "browser", "class": "google-chrome", "profile": "Default",
+                           "argv": ["/opt/google/chrome/chrome", f"--user-data-dir={ud}",
+                                    "--profile-directory=Default"], "windows": []}]}
+        running = {"flag": True}
+        orig = (m.chromium_user_data_running, m.release_chromium_prewarm)
+
+        def is_running(path, running=running):
+            return running["flag"]
+
+        def stop(ud=None, timeout=10, running=running):
+            running["flag"] = False
+            return "stopped"
+
+        m.chromium_user_data_running = is_running
+        m.release_chromium_prewarm = stop
+        try:
+            res = m.preinstall_chromium_sessions(sess)
+        finally:
+            m.chromium_user_data_running, m.release_chromium_prewarm = orig
+        self.assertEqual(res[0][3], "installed")
+        self.assertFalse(running["flag"])
+
+
 if __name__ == "__main__":
     unittest.main()

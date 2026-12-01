@@ -46,7 +46,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.4.6"
+VERSION = "1.4.7"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
 FORMAT = 2
 READ_FORMATS = (1, 2)
@@ -2873,11 +2873,22 @@ def preinstall_chromium_sessions(sess, enabled=True):
     """
     results = []
     seen_running = set()
+    released = set()
     for ud, prof in sess_chromium_profiles(sess):
         try:
             ud_key = os.path.realpath(ud)
         except OSError:
             ud_key = ud
+        if ud_key not in released:
+            released.add(ud_key)
+            if chromium_user_data_running(ud):
+                status = release_chromium_prewarm(ud)
+                if status == "stopped":
+                    log("restore: stopped a windowless chrome prewarm so session "
+                        "snapshots can be installed")
+                elif status == "timeout":
+                    log("restore: chrome prewarm did not exit in time; "
+                        "leaving snapshots uninstalled")
         if ud_key in seen_running or chromium_user_data_running(ud):
             seen_running.add(ud_key)
             log(f"restore: chrome profile {prof} session snapshot: already-running")
@@ -2998,6 +3009,111 @@ def chromium_user_data_running(user_data):
         except OSError:
             continue
     return False
+
+
+
+def chromium_is_prewarm_argv(argv):
+    """True when argv is a windowless Chromium prewarm singleton.
+
+    Omarchy's omarchy-browser-prewarm.service (and similar helpers) start the
+    default browser with --no-startup-window and --keep-alive-for-test so later
+    launches attach in milliseconds. That process holds the user-data dir, so
+    session snapshots cannot be installed, and a later --profile-directory
+    launch is forwarded to the singleton, skips --restore-last-session, and
+    often opens a New Tab in the wrong profile.
+    """
+    for a in argv or []:
+        name = a.split("=", 1)[0]
+        if name in ("--no-startup-window", "--keep-alive-for-test"):
+            return True
+    return False
+
+
+def is_chromium_window_class(cls):
+    """True when a Hyprland client class is a Chromium-family browser window."""
+    s = (cls or "").lower()
+    return any(tok in s for tok in (
+        "chrome", "chromium", "brave", "msedge", "microsoft-edge",
+        "vivaldi", "opera", "helium", "thorium", "cromite", "supermium",
+    ))
+
+
+def chromium_visible_clients():
+    """Mapped Chromium-family windows, or None if Hyprland cannot be queried.
+
+    None means "unknown": callers must not treat a failed query as "no windows"
+    and quit a browser the user may already be looking at.
+    """
+    try:
+        clients = hypr_json("clients")
+    except Exception:
+        return None
+    if not isinstance(clients, list):
+        return None
+    return [
+        c for c in clients
+        if is_chromium_window_class(c.get("class") or c.get("initialClass"))
+    ]
+
+
+def release_chromium_prewarm(user_data=None, timeout=10):
+    """SIGTERM a windowless Chromium prewarm so session snapshots can be installed.
+
+    Leaves the browser alone when any Chromium window is already visible, when
+    Hyprland cannot be queried, or when the running process is not a prewarm.
+    Returns a short status: 'no-prewarm', 'windows-open', 'unknown-windows',
+    'stopped', or 'timeout'.
+    """
+    want = None
+    if user_data:
+        try:
+            want = os.path.realpath(user_data)
+        except OSError:
+            want = user_data
+    pids = []
+    for pid in chromium_browser_main_pids():
+        argv = cmdline(str(pid))
+        if not argv or not chromium_is_prewarm_argv(argv):
+            continue
+        if want:
+            ud = chromium_user_data(base(argv[0]), "", argv)
+            try:
+                if not ud or os.path.realpath(ud) != want:
+                    continue
+            except OSError:
+                continue
+        pids.append(pid)
+    if not pids:
+        return "no-prewarm"
+    visible = chromium_visible_clients()
+    if visible is None:
+        return "unknown-windows"
+    if visible:
+        return "windows-open"
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            log(f"restore: stopping windowless chrome prewarm pid={pid} "
+                "so session snapshots can be installed")
+        except ProcessLookupError:
+            pass
+        except OSError as e:
+            log(f"restore: cannot signal chrome prewarm pid={pid}: {e}")
+    deadline = time.time() + max(1.0, float(timeout))
+    while time.time() < deadline:
+        still = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+                still.append(pid)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                still.append(pid)
+        if not still:
+            return "stopped"
+        time.sleep(0.1)
+    return "timeout"
 
 
 def with_restore_last_session(argv):
@@ -5653,8 +5769,14 @@ class Restorer:
         same user-data dir are left pending so terminals and apps can launch
         immediately. If --restore-last-session opened those windows, we never
         launch the profile again.
+
+        Launch one profile at a time. Starting two at once races for
+        Chromium's singleton: the loser skips --restore-last-session and
+        opens a New Tab, often in the profile that already won.
         """
         now = time.time()
+        settle = max(1, int(self.cfg.get("browser_settle_seconds", 4)))
+        launched = False
         for g in list(self.pending):
             argv = g.get("needs_launch")
             if not argv or g.get("kind") != "browser":
@@ -5663,6 +5785,8 @@ class Restorer:
                 g["needs_launch"] = None
                 continue
             if now < g.get("defer_launch_after", 0):
+                continue
+            if launched:
                 continue
             prof = g.get("profile") or "-"
             cls = g.get("class") or "chromium"
@@ -5674,6 +5798,12 @@ class Restorer:
             g["needs_launch"] = None
             g["launched_argv"] = argv
             g["launched_at"] = time.time()
+            launched = True
+            for other in self.pending:
+                if other is g or other.get("kind") != "browser" or not other.get("needs_launch"):
+                    continue
+                other["defer_launch_after"] = max(
+                    other.get("defer_launch_after") or 0, time.time() + settle)
 
     def wait_pending(self):
         settle = max(1, int(self.cfg.get("browser_settle_seconds", 4)))
