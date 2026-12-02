@@ -46,7 +46,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.4.7"
+VERSION = "1.4.8"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
 FORMAT = 2
 READ_FORMATS = (1, 2)
@@ -98,6 +98,8 @@ DEFAULTS = {
     "per_display": True,           # separate layout per display configuration (docked vs undocked)
     "restore_special": True,       # also save/restore windows on special/scratchpad workspaces
     "monitor_settle_seconds": 3,   # wait after monitor hotplug before switching layouts
+    "monitor_wait_seconds": 20,    # at login, wait up to this long for a real monitor before restoring
+    "monitor_repair": True,        # after a monitor blip, put windows back on the workspaces they were on
 }
 
 # --------------------------------------------------------------------------
@@ -6621,6 +6623,157 @@ def set_pdeathsig():
         pass
 
 
+# ------------------------------------------------- monitor blips (1.4.8) --
+# When the only monitor drops out and returns (a power cycle, a dock or KVM
+# switch), Hyprland parks the workspaces on a FALLBACK monitor and Omarchy's
+# per-monitor workspace numbering renumbers them as the real monitor comes
+# back. The empty workspace Hyprland starts the returning monitor on occupies
+# slot 1, so every window can come back one workspace too high. The saved
+# session must not pick that up, and the windows should go back to where they
+# were.
+FALLBACK_MONITOR = "FALLBACK"
+OMARCHY_MONITOR_BLOCKS = os.path.join(XDG_STATE, "omarchy", "monitors", "workspaces")
+_IGNORED_OCCUPANCY_CLASSES = {"hyprland-dialog"}
+
+
+def real_monitor_names(monitors):
+    """Names of connected monitors that are not Hyprland's FALLBACK stand-in."""
+    out = []
+    for m in monitors or []:
+        name = m.get("name") or ""
+        if name and name != FALLBACK_MONITOR and not m.get("disabled"):
+            out.append(name)
+    return out
+
+
+def omarchy_blocks_ready(monitor_names, path=None):
+    """True when Omarchy's monitor/workspace mapping file lists every monitor.
+
+    No file (older Omarchy, or per-monitor workspaces unused) counts as ready."""
+    path = path or OMARCHY_MONITOR_BLOCKS
+    try:
+        with open(path) as f:
+            rows = [ln.rstrip("\n").split("\t") for ln in f]
+    except OSError:
+        return True
+    listed = {r[1] for r in rows if len(r) >= 3 and r[1]}
+    return all(n in listed for n in monitor_names)
+
+
+def wait_for_monitors(timeout, stable_seconds=2.0, poll=0.5, now=time.time, sleep=time.sleep,
+                      monitors_fn=None, ready_fn=None):
+    """Wait until a real monitor is up and the monitor set has stopped changing.
+
+    Returns True when ready, False on timeout. Restoring onto the FALLBACK
+    monitor, or while Omarchy is still numbering the real one, gets the windows
+    renumbered afterwards."""
+    monitors_fn = monitors_fn or (lambda: hypr_json("monitors"))
+    ready_fn = ready_fn or omarchy_blocks_ready
+    deadline = now() + max(0, timeout)
+    last, since = None, None
+    while True:
+        try:
+            mons = monitors_fn()
+        except Exception:
+            mons = []
+        names = real_monitor_names(mons)
+        sig = None
+        if names and ready_fn(names):
+            sig = tuple(sorted((m.get("name"), (m.get("activeWorkspace") or {}).get("id"))
+                               for m in mons if m.get("name") in names))
+        t = now()
+        if sig is not None:
+            if sig != last:
+                last, since = sig, t
+            if t - since >= stable_seconds:
+                return True
+        else:
+            last, since = None, None
+        if t >= deadline:
+            return False
+        sleep(poll)
+
+
+def occupied_workspaces(windows):
+    """Workspace ids (regular workspaces only) holding at least one window."""
+    ids = set()
+    for w in windows:
+        if (w.get("class") or "").lower() in _IGNORED_OCCUPANCY_CLASSES:
+            continue
+        wid = w.get("workspace")
+        if isinstance(wid, dict):
+            wid = wid.get("id")
+        if isinstance(wid, int) and wid > 0:
+            ids.add(wid)
+    return ids
+
+
+def session_occupied_workspaces(sess):
+    """Workspaces the saved session expects to hold live windows."""
+    wins = []
+    for it in (sess or {}).get("items") or []:
+        if it.get("preserved_from"):
+            continue   # not running: kept after a crash
+        for w in it.get("windows") or []:
+            wins.append({"class": it.get("class"), "workspace": w.get("workspace")})
+    return occupied_workspaces(wins)
+
+
+def live_occupied_workspaces():
+    return occupied_workspaces([
+        {"class": c.get("class") or c.get("initialClass"), "workspace": c.get("workspace")}
+        for c in hypr_json("clients") if c.get("mapped", True)])
+
+
+def repair_after_blip(clean, cfg, waits=(2, 2, 3, 3), sleep=time.sleep, live_fn=None, relayout_fn=None):
+    """After the display set came back unchanged, put windows back where the
+    last clean snapshot had them. Returns "ok", "repaired", "failed" or "skipped"."""
+    live_fn = live_fn or live_occupied_workspaces
+    relayout_fn = relayout_fn or relayout_existing
+    want = session_occupied_workspaces(clean)
+    if not want:
+        return "skipped"
+    live = None
+    for i in range(len(waits) + 1):
+        try:
+            live = live_fn()
+        except Exception as e:
+            log(f"monitor: cannot read windows: {e!r}")
+            return "skipped"
+        if live == want:
+            log("monitor: workspaces unchanged after the display came back" if i == 0 else
+                "monitor: workspaces settled back to the saved ones")
+            return "ok"
+        if i < len(waits):
+            sleep(waits[i])     # Omarchy may still be renumbering
+    if not cfg.get("monitor_repair", True):
+        log(f"monitor: workspaces {sorted(live)} differ from saved {sorted(want)}; monitor_repair is off")
+        return "skipped"
+    log(f"monitor: workspaces {sorted(live)} differ from saved {sorted(want)} after the display "
+        f"came back; putting windows back")
+    try:
+        relayout_fn(clean, cfg)
+        sleep(1)
+        live = live_fn()
+    except Exception as e:
+        log(f"monitor: repair failed: {e!r}")
+        return "failed"
+    if live == want:
+        log("monitor: windows are back on their saved workspaces")
+        return "repaired"
+    log(f"monitor: after repair workspaces are {sorted(live)}, saved {sorted(want)}")
+    return "failed"
+
+
+def read_clean_session():
+    """The session on disk right now, or None."""
+    try:
+        return load_session(SESSION)
+    except (OSError, ValueError):
+        return None
+
+
+
 def socket2_path():
     rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     return os.path.join(rt, "hypr", instance_sig(), ".socket2.sock")
@@ -6653,12 +6806,42 @@ def daemon(args):
     if guard:
         atexit.register(guard.stop)
     cfg = load_config()
+    pre_restore = None
     if cfg["enabled"]:
+        try:
+            if cfg.get("monitor_wait_seconds", 20) > 0:
+                t0 = time.time()
+                if wait_for_monitors(cfg.get("monitor_wait_seconds", 20)):
+                    waited = time.time() - t0
+                    if waited > 3:
+                        log(f"daemon: waited {waited:.0f}s for the monitor before restoring")
+                else:
+                    log("daemon: no settled monitor after "
+                        f"{cfg.get('monitor_wait_seconds', 20)}s; restoring anyway")
+            pre_restore = read_clean_session()
+        except Exception as e:
+            log(f"daemon: monitor wait: {e!r}")
+        restore_started = time.time()
         try:
             restore(argparse.Namespace(dry_run=False, force=False, file=None, prev=False, workspace=None))
         except Exception as e:
             log(f"daemon: restore failed: {e!r}")
+        # A monitor that came up (or was renumbered) while windows were being
+        # placed can leave every workspace one too high; the Hyprland events
+        # for that arrive before this daemon listens, so compare once.
+        try:
+            with open(LAST_RESTORE) as f:
+                restored_now = (json.load(f).get("at") or 0) >= restore_started
+        except (OSError, ValueError):
+            restored_now = False
+        if restored_now and pre_restore and cfg.get("monitor_repair", True):
+            try:
+                repair_after_blip(pre_restore, cfg)
+            except Exception as e:
+                log(f"daemon: post-restore workspace check: {e!r}")
     grace_until = time.time() + 30   # let restored windows settle before saving
+    clean_sess = None                # session as saved before a monitor event began
+    blip_started = 0.0
     sock, buf = None, b""
     next_periodic = time.time() + 5
     pending_at = None
@@ -6712,8 +6895,13 @@ def daemon(args):
                         except Exception as e:
                             log(f"daemon: closewindow tracker: {e!r}")
                     if ev in MONITOR_EVENTS:
-                        # Save under the OLD fingerprint first (best-effort), then
-                        # after settle switch to the matching layout for the new one.
+                        # Remember the session as it was before this event, and
+                        # stop autosaving until the monitors settle, so a
+                        # renumbering during the hotplug is never written down.
+                        # Then switch to the matching layout for the new display.
+                        if clean_sess is None:
+                            clean_sess = read_clean_session()
+                            blip_started = time.time()
                         monitor_pending_at = time.time() + max(1, int(cfg.get("monitor_settle_seconds", 3)))
                     elif ev in STRUCTURAL_EVENTS and ev not in TITLE_EVENTS:
                         t = time.time()
@@ -6724,18 +6912,38 @@ def daemon(args):
         now = time.time()
         if monitor_pending_at and now >= monitor_pending_at:
             monitor_pending_at = None
-            if cfg.get("per_display", True):
+            try:
+                mons_now = hypr_json("monitors")
+            except Exception:
+                mons_now = []
+            real = real_monitor_names(mons_now)
+            if not real and now - blip_started < 300:
+                # Only Hyprland's FALLBACK monitor: windows are parked, not placed.
+                monitor_pending_at = now + 2
+            else:
                 try:
-                    # Snapshot current windows under the previous fingerprint if
-                    # Hyprland hasn't already torn the old layout down completely.
-                    if current_fp:
-                        try:
-                            save(reason="pre-hotplug")
-                        except Exception as e:
-                            log(f"daemon: pre-hotplug save: {e!r}")
                     new_disp = display_fingerprint()
                     new_fp = new_disp["fingerprint"]
-                    if new_fp != current_fp:
+                    if not omarchy_blocks_ready(real) and now - blip_started < 30:
+                        monitor_pending_at = now + 1   # Omarchy is still numbering this monitor
+                    elif new_fp == current_fp:
+                        if clean_sess is not None and cfg.get("monitor_repair", True):
+                            repair_after_blip(clean_sess, cfg)
+                            grace_until = time.time() + 10
+                        clean_sess = None
+                    elif cfg.get("per_display", True):
+                        # Keep the layout from before the change under the old
+                        # fingerprint; the session on disk was frozen at the event.
+                        if current_fp and clean_sess is not None and clean_sess.get("display"):
+                            try:
+                                save_layout_copy(clean_sess, clean_sess["display"])
+                            except Exception as e:
+                                log(f"daemon: pre-hotplug layout copy: {e!r}")
+                        elif current_fp:
+                            try:
+                                save(reason="pre-hotplug")
+                            except Exception as e:
+                                log(f"daemon: pre-hotplug save: {e!r}")
                         log(f"daemon: display config changed -> {new_disp['label']}")
                         path, kind = pick_layout_path()
                         if path and kind in ("exact", "same-identities") and os.path.exists(path):
@@ -6751,14 +6959,18 @@ def daemon(args):
                         current_fp = new_fp
                         remember_current_display(new_disp)
                         grace_until = time.time() + 10
+                        clean_sess = None
+                    else:
+                        clean_sess = None
                 except Exception as e:
                     log(f"daemon: monitor settle failed: {e!r}")
+                    clean_sess = None
         due = (pending_at and now >= pending_at) or now >= next_periodic
         if due:
             reason = "event" if (pending_at and now >= pending_at) else "timer"
             pending_at = first_event = None
             next_periodic = now + max(15, cfg["save_interval_seconds"])
-            if now < grace_until:
+            if now < grace_until or clean_sess is not None:
                 try:
                     track_live_client_pids()
                 except Exception:

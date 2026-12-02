@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.4.7 |
+| **Version** | 1.4.8 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -467,7 +467,9 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
   "resume_agents": true,
   "per_display": true,
   "restore_special": true,
-  "monitor_settle_seconds": 3
+  "monitor_settle_seconds": 3,
+  "monitor_wait_seconds": 20,
+  "monitor_repair": true
 }
 ```
 
@@ -490,6 +492,8 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 | `per_display` | `true` | Separate layout per display fingerprint |
 | `restore_special` | `true` | Save/restore special/scratchpad workspaces |
 | `monitor_settle_seconds` | `3` | Delay after monitor hotplug before switching layouts |
+| `monitor_wait_seconds` | `20` | At login, wait up to this long for a real monitor (not `FALLBACK`) before restoring. `0` disables the wait |
+| `monitor_repair` | `true` | After a monitor drops out and returns, put windows back on the workspaces they were saved on |
 
 ---
 
@@ -527,6 +531,24 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.4.8
+- A monitor that drops out and comes back (a power cycle, a dock or KVM
+  switch) no longer leaves your windows one workspace too high. Hyprland parks
+  the workspaces on its `FALLBACK` monitor, and Omarchy's per-monitor
+  workspace numbering can renumber them around the empty workspace the
+  returning monitor starts on, so workspace 1 ends up blank and everything
+  sits one higher. When the display set comes back unchanged, the daemon now
+  compares the workspaces in use with the last saved session and, if they
+  differ, puts the windows back on their saved workspaces
+  (`monitor_repair`, default on).
+- Autosave is paused from the first monitor event until the monitors settle,
+  and the pre-hotplug layout copy comes from the session saved before the
+  event, so a renumbering is never written down as your layout.
+- At login the daemon waits up to `monitor_wait_seconds` (default 20) for a
+  real monitor, not just `FALLBACK`, and for Omarchy's monitor/workspace
+  mapping before restoring, then checks once that the windows landed on the
+  workspaces that were saved.
 
 ### 1.4.7
 - If a windowless Chromium prewarm is already running at login (Omarchy's
