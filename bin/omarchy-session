@@ -11,10 +11,13 @@
 #   omarchy-session install-hook | uninstall-hook
 #
 # Design notes
-#   * Launch plans are computed at SAVE time (while /proc still describes
-#     the running processes) and stored as argv lists. Restore never passes
-#     a saved string through `sh -c`; argv lists are shlex-quoted before being
-#     handed to Hyprland's exec dispatcher.
+#   * A process writes its own /proc command line, so it is never trusted as
+#     a launch command. Save records a launch identity (desktop entry,
+#     Flatpak/Snap id, AppImage file, known terminal); restore rebuilds the
+#     argv from the entries installed now and never executes saved argv.
+#     Windows from a sandbox without a Flatpak/Snap identity are not saved.
+#     See "launch trust" below. argv lists are shlex-quoted before being
+#     handed to Hyprland's exec dispatcher; nothing goes through `sh -c`.
 #   * A saved session is restored at most once: it is moved into restored/
 #     before anything is launched, and its hash is recorded in
 #     last-restore.json. Sessions saved by the *current* Hyprland instance are
@@ -46,10 +49,10 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.4.8"
+VERSION = "1.5.0"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
-FORMAT = 2
-READ_FORMATS = (1, 2)
+FORMAT = 3
+READ_FORMATS = (1, 2, 3)
 HOME = os.path.expanduser("~")
 XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state")
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
@@ -787,15 +790,6 @@ def environ_var(pid, key):
     return ""
 
 
-def flatpak_id(pid):
-    try:
-        with open(f"/proc/{pid}/cgroup") as f:
-            m = re.search(r"app-flatpak-([A-Za-z0-9._-]+?)-\d+\.scope", f.read())
-            return m.group(1) if m else ""
-    except OSError:
-        return ""
-
-
 def main_process(pid):
     """Chromium/Electron helpers carry --type=...; walk up to the browser process."""
     seen = 0
@@ -921,7 +915,7 @@ def parse_exec(s):
         return []
     out = []
     for p in parts:
-        if p in FIELD_CODES:
+        if p in FIELD_CODES or re.fullmatch(r"@@[a-z]?", p):
             continue
         p = re.sub(r"%[fFuUdDnNickvm]", "", p).replace("%%", "%")
         if p:
@@ -978,9 +972,18 @@ class DesktopIndex:
             return None
         return entry
 
-    def for_class(self, cls, exe_names=()):
+    def by_id(self, did):
+        if not isinstance(did, str) or not did.endswith(".desktop"):
+            return None
+        for e in self.entries:
+            if e["id"] == did:
+                return e
+        return None
+
+    def for_class(self, cls, exe_names=(), accept=None):
         if not cls:
             return None
+        ok = accept or (lambda e: True)
         c = cls.lower()
         stem = lambda e: e["id"][:-8].lower()
         for test in (
@@ -989,22 +992,36 @@ class DesktopIndex:
             lambda e: stem(e).split(".")[-1] == c,
         ):
             for e in self.entries:
-                if test(e):
+                if test(e) and ok(e):
                     return e
         names = {n.lower() for n in exe_names if n}
         if names:
             for e in self.entries:
-                if base(e["argv"][0]).lower() in names and not any(a.startswith("--app") or "://" in a for a in e["argv"][1:]):
+                if (base(e["argv"][0]).lower() in names and ok(e)
+                        and not any(a.startswith("--app") or "://" in a for a in e["argv"][1:])):
                     return e
         return None
 
-    def webapp_for_class(self, cls):
+    def for_sandbox(self, sb):
+        """The desktop entry that launches this Flatpak / Snap app."""
+        if sb[0] not in ("flatpak", "snap"):
+            return None
         for e in self.entries:
-            if e.get("StartupWMClass", "") == cls:
+            if e["id"] == sb[1] + ".desktop" and entry_sandbox(e) == sb:
+                return e
+        for e in self.entries:
+            if entry_sandbox(e) == sb:
+                return e
+        return None
+
+    def webapp_for_class(self, cls, accept=None):
+        ok = accept or (lambda e: True)
+        for e in self.entries:
+            if e.get("StartupWMClass", "") == cls and ok(e):
                 return e
         for e in self.entries:
             url = webapp_url_from_argv(e["argv"])
-            if url and cls_matches_url(cls, url):
+            if url and cls_matches_url(cls, url) and ok(e):
                 return e
         return None
 
@@ -1079,6 +1096,442 @@ def default_terminal_ids():
     return ids
 
 
+# ------------------------------------------------------- launch trust --
+# Trust model (1.5.0). A process writes its own command line, so
+# /proc/<pid>/cmdline is never used as a launch command: a sandboxed Wayland
+# client could otherwise put a host program and its arguments there and have
+# them run outside the sandbox at the next login. Each saved item records a
+# launch *identity* instead:
+#   desktop   an installed .desktop entry (by desktop-file id)
+#   webapp    an installed browser's .desktop entry plus a validated
+#             --app=https://... URL or --app-id (from the window class)
+#   flatpak   an installed Flatpak app id  -> flatpak run <id>
+#   snap      an installed Snap app        -> snap run <app>
+#   appimage  the AppImage file the process runs from (owned by you/root)
+#   terminal  a known terminal binary or TerminalEmulator .desktop entry,
+#             plus a working directory and a resumable program from an
+#             allowlist (resume_commands / known coding agents)
+# Restore rebuilds every launch from the identity with the desktop entries
+# installed right now; saved argv lists are never executed. A window whose
+# process runs in a sandbox the plugin cannot name (its own mount/user/pid
+# namespace, its own root, no_new_privs or a seccomp filter, without a
+# Flatpak or Snap identity) is not saved, and items that cannot be resolved
+# are skipped and logged.
+FLATPAK_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*){2,}")
+SNAP_APP_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)?")
+SNAP_SCOPE_RE = re.compile(
+    r"/snap\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)"
+    r"(?:[-.][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.(?:scope|service)")
+WEBAPP_URL_RE = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d+)?(?:[/?#][^\s\"'\\<>`]*)?")
+PWA_ID_RE = re.compile(r"[a-p]{32}")
+WM_CLASS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
+LAUNCH_VIAS = ("desktop", "webapp", "flatpak", "snap", "appimage", "terminal")
+
+
+def flatpak_installed(app_id):
+    if not isinstance(app_id, str) or not FLATPAK_ID_RE.fullmatch(app_id):
+        return False
+    roots = [os.path.join(XDG_DATA, "flatpak"), "/var/lib/flatpak"]
+    return any(os.path.isdir(os.path.join(r, "app", app_id)) for r in roots)
+
+
+def snap_installed(app):
+    return (isinstance(app, str) and bool(SNAP_APP_RE.fullmatch(app))
+            and os.path.exists(os.path.join("/snap/bin", app)))
+
+
+def _flatpak_info_id(pid):
+    """App name from the sandbox's /.flatpak-info: None if absent, '' if unreadable."""
+    try:
+        with open(f"/proc/{pid}/root/.flatpak-info", encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    section = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Application]" and line.startswith("name="):
+            return line[5:].strip()
+    return ""
+
+
+def _proc_status(pid):
+    out = {}
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def proc_sandbox(pid):
+    """Where a window's process runs, as (kind, detail).
+
+    ("host", "")            an ordinary process of yours in this session
+    ("flatpak", "<app id>") an installed Flatpak app (cgroup / .flatpak-info)
+    ("snap", "<app>")       an installed Snap app (cgroup)
+    ("untrusted", reason)   a sandbox without a recognised identity, or a
+                            process that cannot be inspected
+    """
+    try:
+        st = os.stat(f"/proc/{pid}")
+    except OSError:
+        return "untrusted", "the process is gone"
+    if st.st_uid != os.getuid():
+        return "untrusted", "the process cannot be inspected"
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            cg = f.read()
+    except OSError:
+        cg = ""
+    m = re.search(r"app-flatpak-([A-Za-z0-9._-]+?)-\d+\.scope", cg)
+    fid_cg = m.group(1) if m else ""
+    fid_info = _flatpak_info_id(pid)
+    if fid_info is not None or fid_cg:
+        if fid_info and fid_cg and fid_info != fid_cg:
+            return "untrusted", "its Flatpak identity is inconsistent"
+        fid = fid_info or fid_cg
+        if not flatpak_installed(fid):
+            return "untrusted", "sandboxed without an installed Flatpak app id"
+        return "flatpak", fid
+    m = SNAP_SCOPE_RE.search(cg)
+    if m:
+        snap, app = m.group(1), m.group(2)
+        name = snap if app == snap else f"{snap}.{app}"
+        if snap_installed(name):
+            return "snap", name
+        return "untrusted", "sandboxed without an installed Snap app"
+    try:
+        for ns in ("mnt", "user", "pid"):
+            if os.readlink(f"/proc/{pid}/ns/{ns}") != os.readlink(f"/proc/self/ns/{ns}"):
+                return "untrusted", f"it runs in its own {ns} namespace (a sandbox)"
+        if os.readlink(f"/proc/{pid}/root") != "/":
+            return "untrusted", "it runs under its own root directory (a sandbox)"
+    except OSError:
+        return "untrusted", "its namespaces cannot be inspected"
+    status = _proc_status(pid)
+    if status.get("NoNewPrivs") == "1":
+        return "untrusted", "it runs with no_new_privs (a sandbox)"
+    if status.get("Seccomp") == "2":
+        return "untrusted", "it runs under a seccomp filter (a sandbox)"
+    return "host", ""
+
+
+def entry_sandbox(entry):
+    """The sandbox a desktop entry launches its app in: (kind, app)."""
+    argv = list((entry or {}).get("argv") or [])
+    i = 0
+    if argv and base(argv[0]) == "env":
+        i = 1
+        while i < len(argv) and ("=" in argv[i] or argv[i].startswith("-")):
+            i += 1
+    if i >= len(argv):
+        return "host", ""
+    b = base(argv[i])
+    if b == "flatpak" and "run" in argv[i + 1:]:
+        for a in argv[argv.index("run", i + 1) + 1:]:
+            if not a.startswith("-"):
+                return "flatpak", a.split("/")[0]
+        return "flatpak", ""
+    if b == "snap" and argv[i + 1:i + 2] == ["run"] and len(argv) > i + 2:
+        return "snap", argv[i + 2]
+    if argv[i].startswith("/snap/bin/"):
+        return "snap", b
+    return "host", ""
+
+
+def entry_fits(entry, sb):
+    """True when launching this entry keeps the app in the sandbox it ran in."""
+    if not entry:
+        return False
+    kind = sb[0]
+    if kind == "host":
+        return True
+    if kind in ("flatpak", "snap"):
+        return entry_sandbox(entry) == (kind, sb[1])
+    return False
+
+
+def sandbox_tag(sb):
+    return "host" if sb[0] == "host" else f"{sb[0]}:{sb[1]}"
+
+
+def parse_sandbox_tag(tag):
+    if not tag or tag == "host":
+        return ("host", "")
+    kind, _, ident = str(tag).partition(":")
+    return (kind, ident)
+
+
+def browser_entry_for(desk, names, exe=""):
+    """The installed WebBrowser desktop entry for a host browser process."""
+    keys = {CHROMIUM_USER_DATA.get(n) for n in names if n} - {None}
+    lows = {n.lower() for n in names if n}
+    real = os.path.realpath(strip_deleted(exe)) if exe else ""
+    for e in desk.entries:
+        if "WebBrowser" not in e["cats"] or entry_sandbox(e)[0] != "host":
+            continue
+        b = base(e["argv"][0])
+        if keys and CHROMIUM_USER_DATA.get(b) in keys:
+            return e
+        if b.lower() in lows:
+            return e
+        p = e["argv"][0] if os.path.isabs(e["argv"][0]) else (shutil.which(e["argv"][0]) or "")
+        if real and p and os.path.realpath(p) == real:
+            return e
+    return None
+
+
+def valid_webapp_url(url, cls):
+    """A web-app URL is used only when it is http(s) and is the site the window class names."""
+    return (isinstance(url, str) and len(url) <= 2048 and bool(WEBAPP_URL_RE.fullmatch(url))
+            and cls_matches_url(cls or "", url))
+
+
+def webapp_url_from_class(app):
+    host, _, path = (app or "").partition("_")
+    url = "https://" + host + "/" + path.replace("_", "/").lstrip("/")
+    return url if WEBAPP_URL_RE.fullmatch(url) else ""
+
+
+def appimage_file_ok(path):
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return False
+    if path.startswith(("/tmp/", "/run/", "/proc/", "/dev/", "/var/tmp/")):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    import stat as _stat
+    return (_stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o100) and not st.st_mode & 0o022
+            and st.st_uid in (os.getuid(), 0))
+
+
+def resume_names(cfg):
+    names = set(cfg.get("resume_commands") or [])
+    if cfg.get("resume_agents", True):
+        for spec in AGENTS.values():
+            names.update(spec["bins"])
+    return names
+
+
+def valid_resume(r, cfg):
+    """A resume command is a bare program name from the allowlist plus its
+    saved arguments; the shell resolves the name through PATH."""
+    if not valid_argv(r) or len(r) > 64:
+        return None
+    if "/" in r[0] or r[0] not in resume_names(cfg):
+        return None
+    return list(r)
+
+
+def describe_launch(L):
+    via = (L or {}).get("via")
+    if via == "desktop":
+        return f"desktop entry {L.get('id')}"
+    if via == "webapp":
+        what = L.get("url") or ("app id " + str(L.get("app_id")))
+        return f"web app {what} via desktop entry {L.get('browser')}"
+    if via == "flatpak":
+        return f"flatpak run {L.get('id')}"
+    if via == "snap":
+        return f"snap run {L.get('id')}"
+    if via == "appimage":
+        return f"AppImage {L.get('path')}"
+    if via == "terminal":
+        return f"terminal {L.get('term')}" + (f" (desktop entry {L['id']})" if L.get("id") else "")
+    return "none"
+
+
+def build_launch(it, desk, cfg, default_ids=None):
+    """(item with argv rebuilt from its launch identity, '') or (None, reason).
+
+    The only place restore gets a command from. Nothing saved under argv,
+    plain_argv or tabs[].argv is reused; every argument added here is
+    generated by the plugin and re-validated.
+    """
+    kind, cls = it.get("kind"), it.get("class") or ""
+    L = it.get("launch")
+    if not isinstance(L, dict) or L.get("via") not in LAUNCH_VIAS:
+        return None, "no trusted launch identity"
+    via = L["via"]
+    sb = parse_sandbox_tag(L.get("sandbox"))
+    if sb[0] not in ("host", "flatpak", "snap"):
+        return None, "unknown sandbox"
+    if kind == "terminal":
+        if via != "terminal" or sb[0] != "host":
+            return None, "a terminal must be a known host terminal"
+        term = L.get("term")
+        spec = TERMINALS.get(term) if isinstance(term, str) else None
+        tdesk = None
+        if L.get("id"):
+            tdesk = desk.by_id(L["id"])
+            if not tdesk or "TerminalEmulator" not in tdesk["cats"] or entry_sandbox(tdesk)[0] != "host":
+                return None, f"terminal desktop entry {L['id']} is not installed"
+        if spec is None and tdesk is None:
+            return None, "unknown terminal"
+        base_argv = terminal_base_argv(term, spec, tdesk)
+        if not base_argv:
+            return None, f"terminal {term} is not installed"
+        tcls = cls if WM_CLASS_RE.fullmatch(cls) else ""
+        ids = default_terminal_ids() if default_ids is None else default_ids
+        src = it.get("tabs") or [{"cwd": it.get("cwd"), "resume": it.get("resume"), "atuin": "",
+                                   "hooked": False, "label": ""}]
+        tabs = []
+        for t in src:
+            if not isinstance(t, dict):
+                continue
+            cwd = t.get("cwd")
+            if not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
+                cwd = HOME
+            resume = valid_resume(t.get("resume"), cfg)
+            if t.get("resume") and not resume:
+                log(f"restore: {cls}: dropped a resume command that is not on the allowlist")
+            nt = dict(t, cwd=cwd, resume=resume,
+                      label=(t.get("label") or "") if resume else "")
+            nt["argv"] = ensure_terminal_class(
+                terminal_launch(term, spec, base_argv, cwd, resume, ids, tdesk), tcls, spec)
+            tabs.append(nt)
+        if not tabs:
+            return None, "no terminal tabs"
+        plain = ensure_terminal_class(
+            terminal_launch(term, spec, base_argv, tabs[0]["cwd"], None, ids, tdesk), tcls, spec)
+        return dict(it, argv=tabs[0]["argv"], plain_argv=plain, tabs=tabs,
+                    cwd=tabs[0]["cwd"], resume=tabs[0]["resume"], term=term), ""
+    if via == "desktop":
+        e = desk.by_id(L.get("id"))
+        if not e:
+            return None, f"desktop entry {L.get('id')} is not installed"
+        if sb[0] != "host" and entry_sandbox(e) != sb:
+            return None, f"desktop entry {e['id']} no longer runs it in its {sb[0]} sandbox"
+        argv = list(e["argv"])
+        if kind == "browser" and "WebBrowser" not in e["cats"]:
+            return None, f"desktop entry {e['id']} is not a web browser"
+    elif via == "webapp":
+        if kind != "webapp" or sb[0] != "host":
+            return None, "web app identity on a non-web-app window"
+        e = desk.by_id(L.get("browser"))
+        if not e or "WebBrowser" not in e["cats"] or entry_sandbox(e)[0] != "host":
+            return None, f"browser desktop entry {L.get('browser')} is not installed"
+        url, app_id = L.get("url"), L.get("app_id")
+        if url and valid_webapp_url(url, cls):
+            argv = list(e["argv"]) + [f"--app={url}"]
+        elif app_id and isinstance(app_id, str) and PWA_ID_RE.fullmatch(app_id):
+            argv = list(e["argv"]) + [f"--app-id={app_id}"]
+        else:
+            return None, "web app URL or app id did not validate"
+    elif via == "flatpak":
+        fp = shutil.which("flatpak")
+        if sb != ("flatpak", L.get("id")) or not flatpak_installed(L.get("id")) or not fp:
+            return None, f"Flatpak {L.get('id')} is not installed"
+        argv = [fp, "run", L["id"]]
+    elif via == "snap":
+        sn = shutil.which("snap")
+        if sb != ("snap", L.get("id")) or not snap_installed(L.get("id")) or not sn:
+            return None, f"Snap {L.get('id')} is not installed"
+        argv = [sn, "run", L["id"]]
+    elif via == "appimage":
+        if sb[0] != "host" or not appimage_file_ok(L.get("path")):
+            return None, "AppImage file is missing or not trusted"
+        argv = [L["path"]]
+    else:
+        return None, f"{via} launch on a {kind} window"
+    if kind == "browser":
+        if via != "desktop":
+            return None, "a browser must launch from its desktop entry"
+        argv = [a for a in argv if not a.startswith("--profile-directory")]
+        prof = it.get("profile") or ""
+        if prof and not PROFILE_DIR_RE.fullmatch(prof):
+            return None, "invalid browser profile name"
+        argv = with_profile_directory(argv, prof) if prof else argv
+    elif kind == "webapp":
+        argv = webapp_launch_argv(argv, cls)
+    elif kind != "app":
+        return None, f"unknown kind {kind}"
+    return dict(it, argv=argv), ""
+
+
+def legacy_launch(it, desk):
+    """Launch identity for an item saved before 1.5.0, from its class and
+    desktop id only. Its saved argv is never run; at most a saved Flatpak id
+    is reused when that app is installed."""
+    kind, cls = it.get("kind"), it.get("class") or ""
+    host = lambda e: e if (e and entry_sandbox(e)[0] == "host") else None
+    if kind == "terminal":
+        term = it.get("term")
+        e = host(desk.for_class(cls))
+        tid = e["id"] if (e and "TerminalEmulator" in e["cats"]) else ""
+        if (isinstance(term, str) and term in TERMINALS) or tid:
+            return {"via": "terminal", "term": term if isinstance(term, str) else "", "id": tid,
+                    "sandbox": "host"}
+        return None
+    if kind == "browser":
+        e = host(desk.for_class(cls))
+        if e and "WebBrowser" in e["cats"]:
+            return {"via": "desktop", "id": e["id"], "sandbox": "host"}
+        e = browser_entry_for(desk, [cls])
+        return {"via": "desktop", "id": e["id"], "sandbox": "host"} if e else None
+    if kind == "webapp":
+        e = host(desk.webapp_for_class(cls))
+        if e:
+            return {"via": "desktop", "id": e["id"], "sandbox": "host"}
+        m = WEBAPP_CLASS.match(cls)
+        if not m:
+            return None
+        be = browser_entry_for(desk, [m.group(1), CHROMIUM_USER_DATA.get(m.group(1), "")])
+        if not be:
+            return None
+        app = m.group("app")
+        if PWA_ID_RE.fullmatch(app):
+            return {"via": "webapp", "browser": be["id"], "app_id": app, "sandbox": "host"}
+        url = webapp_url_from_class(app)
+        return {"via": "webapp", "browser": be["id"], "url": url, "sandbox": "host"} if url else None
+    argv = it.get("argv") or []
+    if len(argv) >= 3 and base(argv[0]) == "flatpak" and argv[1] == "run" and flatpak_installed(argv[2]):
+        return {"via": "flatpak", "id": argv[2], "sandbox": "flatpak:" + argv[2]}
+    e = desk.by_id(it.get("desktop_id")) if it.get("desktop_id") else None
+    e = host(e) or host(desk.for_class(cls))
+    return {"via": "desktop", "id": e["id"], "sandbox": "host"} if e else None
+
+
+def resolve_launches(sess, cfg=None, desk=None):
+    """Rebuild every item's launch from its identity; skip what cannot be resolved."""
+    cfg = cfg or load_config()
+    desk = desk or DesktopIndex()
+    ids = default_terminal_ids()
+    items, skipped = [], list(sess.get("skipped") or [])
+    for it in sess.get("items") or []:
+        cls = it.get("class") or "?"
+        if not isinstance(it.get("launch"), dict):
+            L = legacy_launch(it, desk)
+            if L is None:
+                why = "saved by an older version and no installed desktop entry matches it"
+                log(f"restore: not relaunching {cls}: {why}")
+                skipped.append({"class": cls, "reason": "not restored: " + why})
+                continue
+            it = dict(it, launch=L)
+            if it.get("kind") == "terminal":
+                # Resume commands saved before 1.5.0 were not checked for a sandbox.
+                it["tabs"] = [dict(t, resume=None, label="") for t in it.get("tabs") or [] if isinstance(t, dict)]
+                it["resume"] = None
+            log(f"restore: {cls}: older save, launching via {describe_launch(L)}")
+        built, why = build_launch(it, desk, cfg, ids)
+        if built is None:
+            log(f"restore: not relaunching {cls}: {why}")
+            skipped.append({"class": cls, "reason": "not restored: " + why})
+            continue
+        items.append(built)
+    return dict(sess, items=items, skipped=skipped)
+
+
 # ------------------------------------------------------- classification --
 def terminal_spec(cls, pbase, desk_entry):
     if pbase in TERMINALS:
@@ -1117,16 +1570,30 @@ def resume_argv(cfg, shell_pid):
     kids = [k for k in children(shell_pid)]
     if not kids:
         return None
-    fg = kids[-1]
+    return verified_program(cfg, kids[-1])
+
+
+def verified_program(cfg, fg):
+    """[name, args...] for an allowlisted program, or None (see resume_argv)."""
     a = cmdline(fg)
     if not a:
         return None
     name = base(a[0])
     if name not in cfg["resume_commands"]:
         return None
-    # prefer the PATH name over versioned install paths (mise, nix, ...)
-    if shutil.which(name):
-        a = [name] + a[1:]
+    # The program wrote its own argv. Only resume it when it is an ordinary
+    # process in this session (not sandboxed) and really is `name`.
+    sb = proc_sandbox(fg)
+    if sb[0] != "host":
+        _log_once(("resume-sb", name, sb[1]), f"save: not resuming {name}: {sb[1] or sb[0]}")
+        return None
+    exe = os.path.realpath(strip_deleted(exe_of(fg)))
+    where = shutil.which(name) or (a[0] if os.path.isabs(a[0]) else "")
+    if not exe or (base(exe) != name and (not where or os.path.realpath(where) != exe)):
+        _log_once(("resume-exe", name), f"save: not resuming {name}: its executable does not match")
+        return None
+    # Resume by the PATH name; the shell resolves it (mise, nix, ... shims).
+    a = [name] + a[1:]
     if name == "tmux":
         sub = a[1:]
         if sub and sub[0] in ("a", "at", "attach", "attach-session"):
@@ -1368,6 +1835,9 @@ def agent_resume(shell_pid):
     while queue:
         pid, depth = queue.pop(0)
         m = match_agent(pid)
+        if m and proc_sandbox(pid)[0] != "host":
+            _log_once(("agent-sb", m[0]), f"save: not resuming {m[0]}: it runs in a sandbox")
+            return None
         if m:
             name, spec, args, prog = m
             if any(a in spec.get("skip", []) for a in args[:1]) or \
@@ -1652,32 +2122,18 @@ def _cwd_for_shell(shell_pid, proc, home):
     return home, atuin, fresh, "home", shell_pid
 
 
-def terminal_base_argv(term_key, spec, pargv, desk_entry):
+def terminal_base_argv(term_key, spec, desk_entry):
+    """The terminal's own launcher: its desktop entry's Exec, or the known
+    binary found on PATH. Never the running process's command line."""
     if spec and spec.get("launcher"):
-        b = shutil.which(spec["launcher"]) or spec["launcher"]
-        return [b]
+        b = shutil.which(spec["launcher"])
+        return [b] if b else []
     if desk_entry:
         return list(desk_entry["argv"])
-    if not pargv:
-        return []
-    keep = set((spec or {}).get("keep", []))
-    out = [pargv[0]]
-    dirflag = (spec or {}).get("dir", ("",))[-1] if spec and spec["dir"][0] in ("eq", "sep") else None
-    skip_next = False
-    for a in pargv[1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if spec and a == spec.get("exec"):
-            break
-        if dirflag and (a == dirflag):
-            skip_next = True
-            continue
-        if dirflag and a.startswith(dirflag + "="):
-            continue
-        if a.startswith("--") and "=" in a or a in keep:
-            out.append(a)
-    return out
+    if spec and term_key:
+        b = shutil.which(term_key)
+        return [b] if b else []
+    return []
 
 
 def ensure_terminal_class(argv, cls, spec=None):
@@ -3529,7 +3985,16 @@ def snapshot(cfg):
         if any(p.fullmatch(cls) for p in skip):
             skipped.append((cls, "skip_classes"))
             continue
+        wsb = proc_sandbox(c["pid"])
+        if wsb[0] == "untrusted":
+            skipped.append((cls, f"not saved: {wsb[1]}"))
+            _log_once(("sandbox", cls, wsb[1]), f"save: not saving {cls}: {wsb[1]}")
+            continue
         mp = main_process(c["pid"])
+        # main_process() follows --type= in argv, which the process controls;
+        # only group under the parent when it runs in the same place.
+        if mp != c["pid"] and proc_sandbox(mp) != wsb:
+            mp = c["pid"]
         by_pid.setdefault(mp, []).append(c)
 
     items = []
@@ -3539,6 +4004,17 @@ def snapshot(cfg):
         pargv, pexe = cmdline(pid), exe_of(pid)
         pbase = proc_basename(pargv, pexe)
         names = [pbase, base(pexe)]
+        sb = proc_sandbox(pid)
+        if sb[0] == "untrusted":
+            for c in cs:
+                skipped.append((c.get("class") or c.get("initialClass") or "", f"not saved: {sb[1]}"))
+            continue
+        on_host = sb[0] == "host"
+        stag = sandbox_tag(sb)
+        fits = lambda e, sb=sb: entry_fits(e, sb)
+        # argv/exe names only pick among installed desktop entries on the host;
+        # they never become the launch command.
+        hint = names if on_host else ()
         # group this process's windows by class
         classes = {}
         for c in cs:
@@ -3548,7 +4024,7 @@ def snapshot(cfg):
         # window is not given some other window's directory.
         shell_plan = {}
         term_views, term_clients = [], []
-        for cls0, wins0 in classes.items():
+        for cls0, wins0 in (classes.items() if on_host else ()):
             key0, spec0 = terminal_spec(cls0, pbase, desk.for_class(cls0, names))
             if not is_saved_terminal(cls0, pbase, key0, spec0, desk.for_class(cls0, names)):
                 continue
@@ -3565,49 +4041,48 @@ def snapshot(cfg):
                 shell_plan[id(c)] = rec
         for cls, wins in classes.items():
             wins.sort(key=lambda c: window_record(c)["stable"])
-            desk_e = desk.for_class(cls, names)
+            desk_e = desk.for_class(cls, hint, accept=fits) or (None if on_host else desk.for_sandbox(sb))
 
             # ---- web app (chromium --app window with its own class)
             m = WEBAPP_CLASS.match(cls)
-            if m and (pbase in BROWSER_BINS or base(pexe) in BROWSER_BINS or "chrome" in pexe):
-                we = desk.webapp_for_class(cls)
-                strategy = ""
+            if m and (pbase in BROWSER_BINS or base(pexe) in BROWSER_BINS or "chrome" in pexe
+                      or not on_host):
+                we = desk.webapp_for_class(cls, accept=fits)
+                launch = None
                 if we:
-                    argv, strategy = list(we["argv"]), f"desktop file {we['id']}"
-                else:
-                    url = webapp_url_from_argv(pargv)
+                    launch = {"via": "desktop", "id": we["id"], "sandbox": stag}
+                    strategy = f"desktop file {we['id']}"
+                elif on_host:
+                    be = browser_entry_for(desk, names, pexe)
                     app = m.group("app")
-                    chrome_bin = "google-chrome"
-                    if pargv:
-                        tok = pargv[0].split()[0] if (" " in pargv[0]) else pargv[0]
-                        if tok and " " not in tok:
-                            chrome_bin = tok
-                    elif pexe:
-                        chrome_bin = strip_deleted(pexe) or "google-chrome"
-                    if not chrome_bin or " " in chrome_bin or chrome_bin.endswith(" (deleted)"):
-                        chrome_bin = "google-chrome"
-                    if not url and re.fullmatch(r"[a-p]{32}", app):
-                        argv = [chrome_bin, f"--app-id={app}"]
-                        strategy = "installed PWA app id"
-                    else:
-                        if not url:
-                            host, _, path = app.partition("_")
-                            url = "https://" + host + "/" + path.replace("_", "/").lstrip("/")
-                        argv = [chrome_bin, f"--app={url}"]
-                        strategy = "browser --app"
-                argv = webapp_launch_argv(argv, cls)
+                    url = webapp_url_from_argv(pargv)
+                    if url and not valid_webapp_url(url, cls):
+                        url = ""  # not the site the window class names
+                    if be and not url and PWA_ID_RE.fullmatch(app):
+                        launch = {"via": "webapp", "browser": be["id"], "app_id": app, "sandbox": stag}
+                        strategy = f"installed PWA app id via {be['id']}"
+                    elif be:
+                        url = url or webapp_url_from_class(app)
+                        if url:
+                            launch = {"via": "webapp", "browser": be["id"], "url": url, "sandbox": stag}
+                            strategy = f"browser --app via {be['id']}"
+                if not launch:
+                    skipped.append((cls, "web app without a trusted browser desktop entry"))
+                    continue
                 for c in wins:
-                    items.append({"kind": "webapp", "class": cls, "argv": argv,
+                    items.append({"kind": "webapp", "class": cls, "argv": ["-"], "launch": launch,
                                   "strategy": strategy, "windows": [window_record(c)]})
                 continue
 
             # ---- browser
-            if (desk_e and "WebBrowser" in desk_e["cats"]) or pbase in BROWSER_BINS or base(pexe) in BROWSER_BINS:
-                if desk_e and "WebBrowser" in desk_e["cats"]:
-                    argv, strategy = list(desk_e["argv"]), f"desktop file {desk_e['id']}"
-                else:
-                    argv = [a for a in pargv if "://" not in a and not a.startswith(("--app=", "--app-id="))]
-                    strategy = "process cmdline"
+            if ((desk_e and "WebBrowser" in desk_e["cats"])
+                    or (on_host and (pbase in BROWSER_BINS or base(pexe) in BROWSER_BINS))):
+                be = desk_e if (desk_e and "WebBrowser" in desk_e["cats"]) else browser_entry_for(desk, names, pexe)
+                if not be:
+                    skipped.append((cls, "browser without a trusted desktop entry"))
+                    continue
+                argv, strategy = list(be["argv"]), f"desktop file {be['id']}"
+                blaunch = {"via": "desktop", "id": be["id"], "sandbox": stag}
                 # Strip a stale --profile-directory from the process cmdline; we set it per group.
                 argv = [a for a in argv if not a.startswith("--profile-directory")]
                 ud = chromium_user_data(pbase, pexe, pargv, class_hint=cls)
@@ -3634,7 +4109,7 @@ def snapshot(cfg):
                         how = ("browser reopens this profile's windows, matched by their tabs"
                                if ud else "browser reopens its windows, matched by title")
                         browsers[key] = {
-                            "kind": "browser", "class": cls, "argv": pargv2,
+                            "kind": "browser", "class": cls, "argv": pargv2, "launch": blaunch,
                             "profile": prof or "",
                             "strategy": strategy + label + "; " + how,
                             "windows": [],
@@ -3644,7 +4119,7 @@ def snapshot(cfg):
                 continue
 
             # ---- terminal
-            term_key, spec = terminal_spec(cls, pbase, desk_e)
+            term_key, spec = terminal_spec(cls, pbase, desk_e) if on_host else (None, None)
             if (term_key and spec and pbase in TERMINALS and cls not in spec["classes"]
                     and cls.lower() not in [x.lower() for x in spec["classes"]]
                     and not (desk_e and "TerminalEmulator" in desk_e["cats"])):
@@ -3652,15 +4127,46 @@ def snapshot(cfg):
                 if len(classes) > 1:
                     skipped.append((cls, "custom-class window of a shared terminal process"))
                     continue
-                items.append({"kind": "app", "class": cls, "argv": list(pargv),
-                              "strategy": "process cmdline (terminal with custom class)",
+                if not desk_e:
+                    # e.g. Omarchy's `omarchy-launch-tui btop` (class org.omarchy.btop):
+                    # relaunch the known terminal with that class and the
+                    # program, if it is on the resume allowlist and verified.
+                    prog, pcwd = None, HOME
+                    for k in children(pid):
+                        prog = resume_argv(cfg, k) if is_shell(k) else verified_program(cfg, k)
+                        if prog:
+                            pcwd = cwd_of(k) or HOME
+                            break
+                    base_argv = terminal_base_argv(term_key, spec, None)
+                    if not prog or not base_argv or not WM_CLASS_RE.fullmatch(cls):
+                        skipped.append((cls, "terminal app with a custom class, no desktop entry "
+                                             "and no allowlisted program"))
+                        continue
+                    tab = {"cwd": pcwd, "atuin": "", "hooked": False, "resume": prog,
+                           "label": base(prog[0]), "argv": ["-"]}
+                    items.append({"kind": "terminal", "class": cls, "term": term_key,
+                                  "launch": {"via": "terminal", "term": term_key, "id": "", "sandbox": stag},
+                                  "argv": ["-"], "cwd": pcwd, "resume": prog, "plain_argv": ["-"],
+                                  "tabs": [tab],
+                                  "strategy": f"{term_key} with class {cls} running {base(prog[0])}",
+                                  "windows": [window_record(c) for c in wins[:1]]})
+                    continue
+                items.append({"kind": "app", "class": cls, "argv": ["-"],
+                              "launch": {"via": "desktop", "id": desk_e["id"], "sandbox": stag},
+                              "desktop_id": desk_e["id"],
+                              "strategy": f"desktop file {desk_e['id']} (terminal app with custom class)",
                               "windows": [window_record(c) for c in wins]})
                 continue
             if term_key and (spec is None or cls in spec["classes"] or
                              cls.lower() in [x.lower() for x in spec["classes"]] or
                              (desk_e and "TerminalEmulator" in desk_e["cats"])):
                 tdesk = desk_e if (desk_e and "TerminalEmulator" in desk_e["cats"]) else None
-                base_argv = terminal_base_argv(term_key, spec, pargv, tdesk)
+                base_argv = terminal_base_argv(term_key, spec, tdesk)
+                if not base_argv:
+                    skipped.append((cls, f"terminal {term_key} not found on PATH"))
+                    continue
+                tlaunch = {"via": "terminal", "term": term_key, "id": tdesk["id"] if tdesk else "",
+                           "sandbox": stag}
                 for c in wins:
                     plan = shell_plan.get(id(c)) or {
                         "cwd": HOME, "atuin": "", "hooked": False, "source": "home",
@@ -3714,7 +4220,7 @@ def snapshot(cfg):
                     plain = ensure_terminal_class(
                         terminal_launch(term_key, spec, base_argv, sh["cwd"], None, default_ids, tdesk),
                         cls, spec)
-                    items.append({"kind": "terminal", "class": cls, "term": term_key,
+                    items.append({"kind": "terminal", "class": cls, "term": term_key, "launch": tlaunch,
                                   "argv": tabs[0]["argv"], "cwd": sh["cwd"], "resume": sh["resume"],
                                   "plain_argv": plain,
                                   "tabs": tabs,
@@ -3724,28 +4230,38 @@ def snapshot(cfg):
                 continue
 
             # ---- everything else
-            argv, strategy = None, ""
-            fid = flatpak_id(pid)
-            appimage = environ_var(pid, "APPIMAGE")
-            if fid:
-                argv, strategy = ["flatpak", "run", fid], "flatpak"
-            elif appimage and os.path.exists(appimage):
-                argv, strategy = [appimage] + pargv[1:], "AppImage"
-            elif (pargv and os.path.isabs(pargv[0]) and os.access(pargv[0], os.X_OK)
-                  and not pargv[0].startswith(("/tmp/", "/run/", "/proc/")) and not pexe.endswith(" (deleted)")):
-                argv, strategy = list(pargv), "process cmdline"
-            elif pargv and not os.path.isabs(pargv[0]) and shutil.which(pargv[0]):
-                argv, strategy = list(pargv), "process cmdline"
-            elif desk_e:
-                argv, strategy = list(desk_e["argv"]), f"desktop file {desk_e['id']}"
-            if not argv:
-                skipped.append((cls, "no launch command found"))
+            launch, strategy = None, ""
+            if desk_e:
+                launch = {"via": "desktop", "id": desk_e["id"], "sandbox": stag}
+                strategy = f"desktop file {desk_e['id']}"
+            elif sb[0] in ("flatpak", "snap"):
+                launch = {"via": sb[0], "id": sb[1], "sandbox": stag}
+                strategy = f"{sb[0]} {sb[1]}"
+            else:
+                appimage = environ_var(pid, "APPIMAGE")
+                if (appimage and os.path.realpath(strip_deleted(pexe)).startswith("/tmp/.mount_")
+                        and appimage_file_ok(appimage)):
+                    launch = {"via": "appimage", "path": appimage, "sandbox": stag}
+                    strategy = "AppImage"
+            if not launch:
+                skipped.append((cls, "no installed desktop entry matches this app"))
+                _log_once(("nodesk", cls), f"save: not saving {cls}: no installed desktop entry matches it")
                 continue
             if len(wins) > 1:
                 strategy += f"; launched once, {len(wins)} windows matched by title"
-            items.append({"kind": "app", "class": cls, "argv": argv, "strategy": strategy,
+            items.append({"kind": "app", "class": cls, "argv": ["-"], "launch": launch, "strategy": strategy,
                           "desktop_id": desk_e["id"] if desk_e else "",
                           "windows": [window_record(c) for c in wins]})
+
+    # Every launch is (re)built from its identity, exactly as restore will.
+    built_items = []
+    for it in items:
+        built, why = build_launch(it, desk, cfg, default_ids)
+        if built is None:
+            skipped.append((it.get("class") or "", f"not saved: {why}"))
+            continue
+        built_items.append(built)
+    items = built_items
 
     # A plain name for each saved Chromium window; restore pairs by tabs.
     n_chrome = 0
@@ -4822,10 +5338,13 @@ def print_plan(sess):
                     print("     $ env OMARCHY_SR_QUEUE=<per-restore queue> " + shlex.join(it.get("plain_argv") or it["argv"]))
                     continue
         argv = webapp_launch_argv(it["argv"], it.get("class")) if k == "webapp" else it["argv"]
+        print("     launch: " + describe_launch(it.get("launch")))
         print("     $ " + shlex.join(argv))
         print("     dispatch: " + exec_dispatch_string(argv, primary_ws(it) if k == "browser" else ws_selector(it["windows"][0]), use_uwsm))
     if sess.get("skipped"):
-        print("\nNot saved: " + ", ".join(f"{s['class']} ({s['reason']})" for s in sess["skipped"]))
+        print("\nNot saved or not restored:")
+        for s in sess["skipped"]:
+            print(f"     {s['class']}: {s['reason']}")
 
 
 
@@ -6394,6 +6913,8 @@ def restore(args):
         if sess is None:
             log(f"restore: {reason}", echo=True)
             return 0
+        # Launch commands come only from trusted launch identities (1.5.0).
+        sess = resolve_launches(sess, cfg)
         if getattr(args, "workspace", None):
             sess = filter_session(sess, args.workspace)
             if not args.file and not args.dry_run:

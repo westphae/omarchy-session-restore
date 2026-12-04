@@ -730,7 +730,7 @@ class SessionFormatTests(unittest.TestCase):
         chrome = {"id": "w1", "tabs": [{"url": "https://a.example/", "title": "A"}], "active": 0}
         sess = m.load_session(self._write({"format": m.FORMAT, "items": [self.item(chrome=chrome)]}))
         self.assertEqual(len(m.saved_chrome_tabs(sess["items"][0]["windows"][0])), 1)
-        self.assertEqual(m.FORMAT, 2)
+        self.assertEqual(m.FORMAT, 3)
 
     def test_unknown_format_is_refused(self):
         with self.assertRaises(ValueError):

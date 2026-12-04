@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.4.8 |
+| **Version** | 1.5.0 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -278,7 +278,7 @@ because that dispatcher has no neighbor there and leaves the windows stacked.
 | **Windows** | Apps relaunched on the workspaces they were on; floating geometry, fullscreen, maximized, pin |
 | **Terminals** | ghostty (including `org.omarchy.terminal`), kitty, alacritty, foot, wezterm, and any `TerminalEmulator` — the shell's cwd, no shell rc changes; optional Atuin session + tabs + agent resume |
 | **Browsers** | Chrome / Chromium / Brave / Edge / Vivaldi / … once per profile; Firefox-family once; web apps via `.desktop` / `--app=` |
-| **Other apps** | Flatpak, AppImage, and argv from `/proc` — multi-window apps launch once, extras matched by title |
+| **Other apps** | From their installed `.desktop` entry, Flatpak / Snap id, or AppImage file — never from the process command line; multi-window apps launch once, extras matched by title |
 | **Per-display** | Fingerprint-keyed layouts under `~/.local/state/omarchy/session-restore/layouts/` |
 | **Autosave** | Every 60 s and ~3 s after window changes; skipped while the system is stopping |
 | **Menu** | Optional: Save Session, plus Logout / Reboot / Shutdown that snapshot first |
@@ -292,8 +292,8 @@ because that dispatcher has no neighbor there and leaves the windows stacked.
 |---|---|---|
 | **Terminals** | process / class table + `TerminalEmulator` desktop category | One window per saved window. The directory is `/proc/<shell>/cwd` of the interactive shell that is the terminal's direct child — not vim, ssh, or an agent. Several Ghostty windows in one process are paired with those shells in start order. If a window cannot be paired, a fresh hook directory is used when it identifies exactly one folder, otherwise `$HOME`. Known TUIs relaunch; coding agents resume. The shell hook is optional and only adds the Atuin session and tab handoff. |
 | **Browsers** | `WebBrowser` desktop category / binary table | Chromium-family: **once per profile** with `--profile-directory=…`. A pre-logout session snapshot is restored after a clean exit. Firefox-family: once. Windows moved to saved workspaces by title. |
-| **Web apps** | `chrome-<site>-Default`-style classes | Via `.desktop` (`StartupWMClass`), else `--app=URL`, else URL from class. |
-| **Everything else** | `/proc/<pid>/cmdline`, flatpak cgroup, `$APPIMAGE`, `.desktop` | Same argv / `flatpak run` / AppImage / desktop `Exec`. Multi-window apps launch once; extras matched by title. |
+| **Web apps** | `chrome-<site>-Default`-style classes | Via `.desktop` (`StartupWMClass`), else the installed browser's `.desktop` entry with `--app=https://…` (only the site the window class names) or `--app-id=…`. |
+| **Everything else** | installed `.desktop` entry, Flatpak / Snap identity, verified AppImage | Desktop `Exec` / `flatpak run <id>` / `snap run <app>` / the AppImage file, with no extra arguments. Apps with no matching desktop entry are not saved. Multi-window apps launch once; extras matched by title. |
 
 Floating state, size/position (floating windows), fullscreen/maximized and
 pin are re-applied. Per-workspace layout mode (dwindle / scrolling / floating)
@@ -412,9 +412,10 @@ tab, since every copy would show the same session.
   (exact final snapshot; freezes autosave for 2 minutes so Omarchy’s “close
   all windows” step cannot overwrite it), then the stock `omarchy-system`
   command.
-* Launch commands are computed **at save time** (while `/proc` still knows
-  everything) and stored as argv lists. Restore never runs a saved string
-  through `sh -c`.
+* Save records a **launch identity** for each window, not its command line
+  (see *Launch trust* below). Restore rebuilds every command from that
+  identity and the desktop entries installed at that moment, and never runs
+  a saved string through `sh -c`.
 
 ### Safety
 
@@ -427,6 +428,43 @@ tab, since every copy would show the same session.
   `max_age_hours` (default 7 days), or Hyprland has been up longer than
   15 minutes.
 * Apps already open (e.g. autostart) are claimed, not double-launched.
+
+### Launch trust
+
+A process writes its own `/proc/<pid>/cmdline`, so a window's command line
+says nothing trustworthy about how to start it. A sandboxed app could put a
+host program and its arguments there, and replaying that at login would run
+it outside the sandbox. Since 1.5.0 the plugin never launches a captured
+command line:
+
+* **What is saved.** Each item gets a launch identity: an installed `.desktop`
+  entry (matched by window class / `StartupWMClass`, desktop-file id, or the
+  binary the entry runs), an installed Flatpak or Snap app id, the AppImage
+  file the process runs from (owned by you or root, not group/world
+  writable), or a known terminal (its `TerminalEmulator` entry or binary on
+  `PATH`).
+* **Sandboxes.** Flatpak apps are recognised from `/.flatpak-info` and the
+  `app-flatpak-*` cgroup and relaunch with `flatpak run <id>` or their
+  exported entry; Snap apps from their `snap.*` cgroup. A window whose
+  process runs in its own mount/user/pid namespace or root, or with
+  `no_new_privs` / a seccomp filter, without one of those identities
+  (bubblewrap, firejail, containers, …) is **not saved** and is listed under
+  "Not saved" in `restore --dry-run`.
+* **Arguments.** Only arguments the plugin generates and re-checks at restore
+  are added: `--profile-directory=` (a Chromium profile name), a web app's
+  `--app=https://…` that matches its window class or a 32-letter `--app-id=`,
+  a terminal's working directory and window class, and the program a
+  terminal tab was running when it is on the `resume_commands` allowlist or
+  a known coding agent and ran unsandboxed as that program (resumed by name
+  through your shell's `PATH`; agents keep only the flags listed for them).
+  Everything else on the original command line is dropped.
+* **Restore.** Commands are rebuilt from the identity with the entries
+  installed now. If an entry is gone, a Flatpak is uninstalled, or a value
+  does not validate, that item is skipped and logged.
+* **Older saves.** Sessions written before 1.5.0 are migrated by window class
+  and desktop id only; their argv is never run, and their terminal resume
+  commands are dropped (the tab reopens in its folder). Items that cannot be
+  matched to an installed entry are skipped.
 
 ---
 
@@ -520,8 +558,10 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 * **Ghostty splits** come back as tabs; tab-to-window assignment is based on
   shell start times. Ghostty restored windows run with
   `--gtk-single-instance=false` so `--working-directory` is honored.
-* **In-app documents** reopen however the app normally does, unless they were
-  on the original command line.
+* **In-app documents** reopen however the app normally does; the original
+  command line is not reused (see *Launch trust*). Apps without an installed
+  `.desktop` entry, and apps in a sandbox other than Flatpak or Snap, are not
+  restored.
 * A hard power-off still restores the last autosave (≤ 60 s old). Logging out
   via `uwsm stop` / a keybinding instead of the menu skips the final snapshot.
   Reboot and poweroff from anywhere (menu, `omarchy update`'s reboot prompt,
@@ -531,6 +571,21 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.5.0
+- **Launch trust.** Restore no longer treats a running app's captured
+  command line (`/proc/<pid>/cmdline`) as a launch command. Each saved window
+  now records a launch identity — installed desktop entry, Flatpak / Snap
+  app id, AppImage file, or known terminal — and restore rebuilds the command
+  from the entries installed at that moment, adding only arguments it
+  generates and re-validates (Chromium profile, web-app URL or app id,
+  terminal folder and class, allowlisted resume program). Windows from a
+  sandbox without a Flatpak or Snap identity are not saved. Sessions saved
+  by older versions are migrated by class and desktop id; their argv is never
+  run.
+- `restore --dry-run` shows each item's launch identity and lists what is
+  not saved or not restored, with the reason.
+- Session format 3 (formats 1 and 2 still load).
 
 ### 1.4.8
 - A monitor that drops out and comes back (a power cycle, a dock or KVM
