@@ -6913,8 +6913,6 @@ def restore(args):
         if sess is None:
             log(f"restore: {reason}", echo=True)
             return 0
-        # Launch commands come only from trusted launch identities (1.5.0).
-        sess = resolve_launches(sess, cfg)
         if getattr(args, "workspace", None):
             sess = filter_session(sess, args.workspace)
             if not args.file and not args.dry_run:
@@ -6922,6 +6920,7 @@ def restore(args):
                     "copy it and use --file", echo=True)
                 return 1
         if args.dry_run:
+            sess = resolve_launches(sess, cfg)
             describe(sess, path)
             if reason and not args.force:
                 print(f"Automatic restore would be SKIPPED: {reason}.")
@@ -6977,6 +6976,12 @@ def restore(args):
             }) + "\n")
         for f in sorted(glob.glob(os.path.join(RESTORED_DIR, "*.json")))[:-20]:
             os.unlink(f)
+        # Launch commands come only from trusted launch identities (1.5.0).
+        try:
+            sess = resolve_launches(sess, cfg)
+        except Exception as e:
+            log(f"restore: cannot resolve launch identities, launching nothing: {e!r}", echo=True)
+            return 1
         log(f"restore: starting ({windows_count(sess)} windows from {path}"
             f", display_match={sess.get('_display_match')})", echo=True)
         placed, failed = Restorer(cfg).run(sess)
