@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
 FORMAT = 3
 READ_FORMATS = (1, 2, 3)
@@ -67,6 +67,7 @@ LOG = os.path.join(STATE_DIR, "session-restore.log")
 DAEMON_LOCK = os.path.join(STATE_DIR, "daemon.lock")
 SAVE_LOCK = os.path.join(STATE_DIR, "save.lock")
 RESTORE_LOCK = os.path.join(STATE_DIR, "restore.lock")
+CHROME_HOLD = os.path.join(STATE_DIR, "chrome-hold.json")
 LAYOUTS_DIR = os.path.join(STATE_DIR, "layouts")
 LAYOUTS_INDEX = os.path.join(LAYOUTS_DIR, "index.json")
 CURRENT_FP_FILE = os.path.join(STATE_DIR, "current-display.json")
@@ -103,6 +104,7 @@ DEFAULTS = {
     "monitor_settle_seconds": 3,   # wait after monitor hotplug before switching layouts
     "monitor_wait_seconds": 20,    # at login, wait up to this long for a real monitor before restoring
     "monitor_repair": True,        # after a monitor blip, put windows back on the workspaces they were on
+    "chrome_loss_hold_seconds": 120,  # hold a sudden loss of most Chrome windows this long before accepting it
 }
 
 # --------------------------------------------------------------------------
@@ -4381,11 +4383,16 @@ def chrome_window_count(sess):
 
 
 def would_lose_chrome_session(old, new):
-    """True if an automatic save would drop Chrome windows or a profile.
+    """True if an automatic save looks like Chrome falling over, not a user closing windows.
 
-    After a mid-restore Chrome crash the live desk may have no browser
-    windows left. Writing that as session.json would make the next login
-    restore the crashed desk instead of the pre-reboot session.
+    Closing one window, a profile's last window, or even several windows is
+    normal and is saved at once. Only a sudden collapse is suspect, because
+    saving it would overwrite a good session with a broken one:
+      * profiles merged into one unnamed group (Chrome upgraded while running),
+      * every Chrome window gone (a crash right after restore), or
+      * most windows gone in one step (at least 3, and at least half).
+    The caller holds such a save for chrome_loss_hold_seconds (see
+    chrome_loss_held) and accepts it if it persists.
     """
     if not old or not new:
         return False
@@ -4394,11 +4401,48 @@ def would_lose_chrome_session(old, new):
     old_n, new_n = chrome_window_count(old), chrome_window_count(new)
     if old_n > 0 and new_n == 0:
         return True
-    old_named = {p for p in chrome_browser_profiles(old) if p}
-    new_named = {p for p in chrome_browser_profiles(new) if p}
-    if old_named and (old_named - new_named) and new_n < old_n:
-        return True
-    return False
+    lost = old_n - new_n
+    return lost >= 3 and lost * 2 >= old_n
+
+
+def chrome_loss_held(old, new, hold_seconds, now=None, path=None):
+    """Hold a suspicious Chrome loss for a bounded time; False once it is accepted.
+
+    The first sighting starts the clock (kept on disk so a daemon restart does
+    not reset it). While the same kind of loss persists the previous session
+    stays. After hold_seconds the new state is taken as real, or sooner if
+    Chrome recovers (the save no longer looks like a loss).
+    """
+    path = path or CHROME_HOLD
+    now = time.time() if now is None else now
+    if not would_lose_chrome_session(old, new):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return False
+    first = now
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+        if (rec.get("boot_id") == boot_id() and rec.get("instance") == instance_sig()
+                and 0 <= now - float(rec.get("first", 0)) < 24 * 3600):
+            first = float(rec["first"])
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    if now - first >= max(0, hold_seconds):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return False
+    if first == now:
+        try:
+            atomic_write(path, json.dumps({"first": now, "boot_id": boot_id(),
+                                           "instance": instance_sig()}) + "\n")
+        except OSError:
+            pass
+    return True
 
 
 
@@ -4833,14 +4877,15 @@ def save(final=False, reason="manual"):
             log(f"save ({reason}): no windows, keeping previous session")
             return 0
         old = old_pre
-        lose = (would_lose_chrome_session(old, sess) if old and not final
+        lose = (chrome_loss_held(old, sess, cfg.get("chrome_loss_hold_seconds", 120)) if old and not final
                 else (old and would_collapse_chrome_profiles(old, sess)))
         if lose:
-            log(f"save ({reason}): refusing collapsed Chrome session "
+            log(f"save ({reason}): holding a sudden loss of Chrome windows "
                 f"(had {sorted(p for p in chrome_browser_profiles(old) if p)!r} "
                 f"{chrome_window_count(old)} windows, "
                 f"new {sorted(chrome_browser_profiles(sess))!r} "
-                f"{chrome_window_count(sess)} windows); keeping previous",
+                f"{chrome_window_count(sess)} windows); keeping previous for up to "
+                f"{cfg.get('chrome_loss_hold_seconds', 120)}s",
                 echo=True)
             if final:
                 atomic_write(FREEZE, str(time.time() + 120), 0o600)

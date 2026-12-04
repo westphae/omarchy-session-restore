@@ -405,19 +405,50 @@ class MidUpgradeChromeTests(unittest.TestCase):
         self.assertFalse(m.would_collapse_chrome_profiles(old, after_crash))
         self.assertFalse(m.would_lose_chrome_session(old, old))
 
-    def test_save_guard_refuses_dropping_a_profile(self):
-        old = {"items": [
-            {"kind": "browser", "class": "google-chrome", "profile": "Default",
-             "windows": [{"title": "a"}, {"title": "b"}]},
-            {"kind": "browser", "class": "google-chrome", "profile": "Profile 1",
-             "windows": [{"title": "c"}, {"title": "d"}]},
-        ]}
-        dropped = {"items": [
-            {"kind": "browser", "class": "google-chrome", "profile": "Default",
-             "windows": [{"title": "a"}]},
-        ]}
-        self.assertTrue(m.would_lose_chrome_session(old, dropped))
-        self.assertFalse(m.would_lose_chrome_session(dropped, old))
+    def _prof(self, name, n):
+        return {"kind": "browser", "class": "google-chrome", "profile": name,
+                "windows": [{"title": f"{name}{i}"} for i in range(n)]}
+
+    def test_closing_a_window_or_a_whole_profile_is_normal(self):
+        old = {"items": [self._prof("Default", 2), self._prof("Profile 1", 1), self._prof("Profile 2", 1)]}
+        self.assertFalse(m.would_lose_chrome_session(old, {"items": [self._prof("Default", 1)] +
+                                                           [self._prof("Profile 1", 1), self._prof("Profile 2", 1)]}))
+        no_p2 = {"items": [self._prof("Default", 2), self._prof("Profile 1", 1)]}
+        self.assertFalse(m.would_lose_chrome_session(old, no_p2))
+        two_profiles_gone = {"items": [self._prof("Default", 2)]}
+        self.assertFalse(m.would_lose_chrome_session(old, two_profiles_gone))
+
+    def test_sudden_loss_of_most_windows_is_suspect(self):
+        old = {"items": [self._prof("Default", 4), self._prof("Profile 1", 2)]}
+        self.assertTrue(m.would_lose_chrome_session(old, {"items": [self._prof("Default", 2)]}))
+        # Closing three of eight still counts as normal use (less than half).
+        big = {"items": [self._prof("Default", 8)]}
+        self.assertFalse(m.would_lose_chrome_session(big, {"items": [self._prof("Default", 5)]}))
+
+    def test_a_suspect_loss_is_held_then_accepted(self):
+        old = {"items": [self._prof("Default", 3)]}
+        gone = {"items": []}
+        with tempfile.TemporaryDirectory() as d:
+            hold = os.path.join(d, "chrome-hold.json")
+            self.assertTrue(m.chrome_loss_held(old, gone, 120, now=1000, path=hold))
+            self.assertTrue(m.chrome_loss_held(old, gone, 120, now=1060, path=hold))
+            self.assertFalse(m.chrome_loss_held(old, gone, 120, now=1121, path=hold))
+            self.assertFalse(os.path.exists(hold))
+
+    def test_hold_clock_resets_when_chrome_recovers(self):
+        old = {"items": [self._prof("Default", 3)]}
+        with tempfile.TemporaryDirectory() as d:
+            hold = os.path.join(d, "chrome-hold.json")
+            self.assertTrue(m.chrome_loss_held(old, {"items": []}, 120, now=1000, path=hold))
+            self.assertFalse(m.chrome_loss_held(old, old, 120, now=1050, path=hold))
+            self.assertTrue(m.chrome_loss_held(old, {"items": []}, 120, now=1100, path=hold))
+            self.assertTrue(m.chrome_loss_held(old, {"items": []}, 120, now=1200, path=hold))
+            self.assertFalse(m.chrome_loss_held(old, {"items": []}, 120, now=1221, path=hold))
+
+    def test_zero_hold_accepts_immediately(self):
+        old = {"items": [self._prof("Default", 3)]}
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(m.chrome_loss_held(old, {"items": []}, 0, now=5, path=os.path.join(d, "h")))
 
 
 class PendingFinishTests(unittest.TestCase):

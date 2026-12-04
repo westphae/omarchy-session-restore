@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.5.0 |
+| **Version** | 1.5.1 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -507,7 +507,8 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
   "restore_special": true,
   "monitor_settle_seconds": 3,
   "monitor_wait_seconds": 20,
-  "monitor_repair": true
+  "monitor_repair": true,
+  "chrome_loss_hold_seconds": 120
 }
 ```
 
@@ -532,6 +533,7 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 | `monitor_settle_seconds` | `3` | Delay after monitor hotplug before switching layouts |
 | `monitor_wait_seconds` | `20` | At login, wait up to this long for a real monitor (not `FALLBACK`) before restoring. `0` disables the wait |
 | `monitor_repair` | `true` | After a monitor drops out and returns, put windows back on the workspaces they were saved on |
+| `chrome_loss_hold_seconds` | `120` | Hold an autosave that shows Chrome suddenly losing most of its windows (all of them, or at least 3 and half in one step, or profiles merging into one) for this long before accepting it. Closing one window or a whole profile is saved at once. `0` never holds |
 
 ---
 
@@ -571,6 +573,15 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.5.1
+- Closing a Chrome window, or a profile's last window, no longer stops
+  autosave. The guard that keeps a broken Chrome from overwriting a good
+  session (an upgrade merging profiles, a crash right after restore) now
+  triggers only on a sudden collapse: all Chrome windows gone, profiles merged
+  into one, or at least 3 windows and half of them lost in one step. Even then
+  the previous session is held for at most `chrome_loss_hold_seconds` (default
+  120) and the new state is saved if it persists.
 
 ### 1.5.0
 - **Launch trust.** Restore no longer treats a running app's captured
