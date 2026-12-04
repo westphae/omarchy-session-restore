@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
 FORMAT = 3
 READ_FORMATS = (1, 2, 3)
@@ -2540,6 +2540,40 @@ def leftover_claim_ids(group_profile, group_class, other_group_waiting, clients)
         if addr:
             claim.append(addr)
     return claim
+
+
+def duplicate_reopens(reopened, live, placed, claimed=()):
+    """Addresses among `reopened` that only repeat a window restore already placed.
+
+    reopened  [(address, class)] windows Ctrl+Shift+T created during this restore
+    live      address → Hyprland client, right now
+    placed    address → saved window dict, for windows paired with a saved one
+    claimed   addresses already paired with a saved window
+
+    A reopened window is a duplicate when it is not itself paired with a saved
+    window and its title is the same page as a window that was (unread counts
+    and the like ignored). Anything else is left alone.
+    """
+    out = []
+    for addr, cls in reopened:
+        c = live.get(addr)
+        if not c or addr in placed or addr in claimed:
+            continue
+        if (c.get("class") or c.get("initialClass") or "").lower() != cls:
+            continue
+        title = c.get("title") or ""
+        if not title or is_ntp_like_title(title):
+            continue
+        for oaddr, saved in placed.items():
+            o = live.get(oaddr)
+            if not o or oaddr == addr:
+                continue
+            if (o.get("class") or o.get("initialClass") or "").lower() != cls:
+                continue
+            if title_similarity(saved.get("title") or "", title) > 0.9:
+                out.append(addr)
+                break
+    return out
 
 
 def clip_title(title, n=80):
@@ -5466,6 +5500,7 @@ class Restorer:
         self.placed = 0
         self.failed = []
         self.placed_at = {}    # address → saved window, for layout rebuild
+        self.reopened = []     # (address, class) of windows our Ctrl+Shift+T created
         self._prof_cache = {}
         self.hooked = hook_installed()
         self.refocus = None
@@ -6215,6 +6250,8 @@ class Restorer:
                    if c.get("address") not in before
                    and (c.get("class") or c.get("initialClass") or "").lower() == (g.get("class") or "").lower()]
             if new:
+                for c in new:
+                    self.reopened.append((c.get("address"), (c.get("class") or c.get("initialClass") or "").lower()))
                 return True
         log(f"restore: reopen produced no new {g.get('class')} window for profile {g.get('profile') or '-'}; stopping")
         g["reopen_stop"] = True
@@ -6453,6 +6490,31 @@ class Restorer:
                 self._close_profile_pickers(final=True)
                 break
             time.sleep(0.25)
+        try:
+            self._close_duplicate_reopens()
+        except Exception as e:
+            log(f"restore: duplicate check failed: {e!r}")
+
+    def _close_duplicate_reopens(self):
+        """Close windows our Ctrl+Shift+T opened that only repeat a window already restored.
+
+        Chrome's recently-closed list can start with a window Chrome has
+        already brought back itself, so the shortcut opens a second copy. Only
+        windows this restore created are considered, only once no further
+        reopen is coming (a closed duplicate would sit on top of the list
+        again), and only when the window was not paired with a saved window and
+        repeats the title of one that was.
+        """
+        if not self.reopened:
+            return
+        live = {c.get("address"): c for c in self.clients()}
+        placed = {a: w for a, w in (self.placed_at or {}).items() if isinstance(w, dict)}
+        for addr in duplicate_reopens(self.reopened, live, placed, self.claimed):
+            c = live[addr]
+            ok = dispatch(f"hl.dsp.window.close({{ window = {lua_long('address:' + addr)} }})")
+            log(f"restore: closed a duplicate window opened by reopen class={c.get('class')} "
+                f"title={clip_title(c.get('title') or '')!r}{'' if ok else ' (dispatch failed)'}")
+        self.reopened = []
 
     def _note_browser_window_arrivals(self):
         """Track when each browser group's windows first appear / change."""
@@ -6813,7 +6875,7 @@ class Restorer:
                         "windows": list(wins), "remaining": list(wins), "snapshot": snapshot,
                         "deadline": now + wait, "deadline_cap": now + wait + wait // 2,
                         "reopen_after": reopen_after, "reopen_attempts": 0,
-                        "reopen_budget": len(wins), "reopen_stop": False,
+                        "reopen_budget": len(wins) + 2, "reopen_stop": False,
                         "min_reopen_gap": max(4, settle),
                         "first_window_at": None, "last_group_change": None,
                         "seen_addrs": [], "reopen_standin": None,

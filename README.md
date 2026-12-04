@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.5.1 |
+| **Version** | 1.5.2 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -573,6 +573,16 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.5.2
+- A restore no longer leaves a second copy of a Chrome window. When Chrome's
+  own restore brings back only some of a profile's windows, the plugin
+  reopens the rest with Ctrl+Shift+T, and Chrome's recently-closed list can
+  start with a window that is already open again. Once the reopens are done,
+  the plugin closes any window its own shortcut opened that was not paired
+  with a saved window and repeats the title of one that was. Windows it did
+  not open are never touched. The reopen allowance now covers one such
+  duplicate per profile.
 
 ### 1.5.1
 - Closing a Chrome window, or a profile's last window, no longer stops
