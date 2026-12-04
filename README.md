@@ -14,7 +14,7 @@ quietly and restores once on the next login.
 | | |
 |---|---|
 | **Plugin id** | `eric.session-restore` |
-| **Version** | 1.5.2 |
+| **Version** | 1.5.3 |
 | **License** | MIT |
 | **Author** | Eric Westphal ([@westphae](https://github.com/westphae)) |
 | **Based on** | [wbarakat/omarchy-session-restore](https://github.com/wbarakat/omarchy-session-restore) (MIT, © 2026 Waleed) |
@@ -189,22 +189,45 @@ omarchy-session status
 omarchy-session restore --dry-run
 ```
 
-### Chrome: Continue where you left off
+### Chrome: restoring every window
 
-Browsers only reopen their tabs if the browser itself restores them. In
-Chrome (and Chromium-family browsers):
+You do not need to change any Chrome setting. This plugin starts each
+profile with `--profile-directory=…` and `--restore-last-session`, and that
+flag restores the last session whatever **Settings → On startup** says
+(including the default, *Open the New Tab page*). The plugin never edits
+that setting. **Continue where you left off** only matters when Chrome is
+started some other way, such as by hand or from a launcher; it makes no
+difference to a restore done by this plugin.
 
-**Settings → On startup → Continue where you left off**
+How the windows come back:
 
-Do that once per profile you care about. This plugin launches each profile
-with `--profile-directory=…` and `--restore-last-session`.
+1. **Before launch**, for each profile whose Chrome is not running, the plugin
+   compares its private copy of that profile's session files with Chrome's own
+   newest file. If the copy lists more windows, it is installed as a newer
+   `Session_*`/`Tabs_*` pair. Chrome's own files are backed up first (the last
+   three backups are kept under the plugin's state directory, in
+   `chrome-sessions/<id>/backup/`) and are never deleted or edited. Nothing
+   else in the profile is touched: not cookies, history, extensions or the
+   `Preferences` settings. The only exception is Chrome's "crashed" exit flag,
+   which is cleared while no Chrome is running so its *Restore pages?* bubble
+   does not appear on top of the restore; turn that off with
+   `chrome_clear_crash_flag`. How Chrome last exited (normal, session-end or
+   crashed) does not matter when the copy has more windows. When the counts are
+   equal, a crash is left alone.
+2. **Chrome restores every window itself.** The plugin counts the open Chrome
+   windows against the saved session and waits for them to pair with their
+   saved windows (Chrome writes its session files a few seconds late).
+3. **Only if windows are still missing** does the plugin press Ctrl+Shift+T
+   (Reopen closed window) as a fallback, and it closes any window that
+   shortcut opened as a duplicate of one already restored.
 
-A normal logout, and a reboot that Chrome records as `SessionEnded`, closes
-windows one by one, so Chrome then remembers only the last window of each
-profile. On every save that changes the window list, and on the final
-pre-logout save, the plugin keeps a private copy of that profile's Chrome
-session files and puts that copy back before launch. A crash is left alone —
-Chrome's own file still has the full session.
+The copy is taken whenever the window list changes and on the final
+pre-logout save. A logout closes Chrome's windows one at a time, so a copy
+taken during that would hold fewer windows. When a new copy has fewer windows
+than the one it replaces, the larger one is kept aside; if the drop happened
+within `chrome_session_burst_seconds` (default 60) of the end of the session,
+restore uses the copy from before it. A window you closed on purpose, followed
+by any other activity, just becomes the new copy.
 
 Several Chrome profiles share one browser process, so neither the process
 nor the window title says which profile a window belongs to. Each profile's
@@ -258,8 +281,8 @@ because that dispatcher has no neighbor there and leaves the windows stacked.
 - **Multi-profile Chrome that just works.** Chromium-family browsers launch
   once per profile with `--profile-directory=…`, so the profile picker never
   interrupts restore. A clean logout no longer collapses each profile to its
-  last window. Pair with Chrome → Settings → On startup →
-  **Continue where you left off**.
+  last window. No Chrome setting is needed: the plugin puts the saved session
+  back before launch and starts each profile with `--restore-last-session`.
 - **Docked vs undocked layouts.** A separate layout is remembered for each
   display fingerprint (make/model/serial + geometry). Hotplug settles, then
   windows re-place themselves. First time on a new dock or USB-C display you
@@ -508,7 +531,9 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
   "monitor_settle_seconds": 3,
   "monitor_wait_seconds": 20,
   "monitor_repair": true,
-  "chrome_loss_hold_seconds": 120
+  "chrome_loss_hold_seconds": 120,
+  "chrome_session_burst_seconds": 60,
+  "chrome_clear_crash_flag": true
 }
 ```
 
@@ -521,7 +546,9 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 | `browser_wait_seconds` | `150` | Cap on how long to wait for browser windows. Restore returns as soon as every saved window has matched. While new windows are still appearing the cap can stretch by half again |
 | `browser_settle_seconds` | `12` | Quiet period with no new windows before reopening a missing Chrome window |
 | `browser_primary_wait_seconds` | `15` | When several profiles of one Chromium browser are restored, wait up to this long for the first profile's browser process before launching the others |
-| `restore_chromium_session` | `true` | After a clean Chrome exit, restore the pre-logout session snapshot so every window comes back |
+| `restore_chromium_session` | `true` | Before launching a Chrome profile, install the saved session snapshot when it lists more windows than Chrome's own newest session file (Chrome's files are backed up first), so Chrome restores every window itself |
+| `chrome_session_burst_seconds` | `60` | A drop in a profile's window count that happens within this long, right before the session ends (a logout closing windows one by one), is not the state to restore; restore uses the snapshot from before it |
+| `chrome_clear_crash_flag` | `true` | While no Chrome is running, clear the profile's "crashed" exit flag in `Preferences` so Chrome's *Restore pages?* bubble does not appear on top of the restore. This is the only thing the plugin writes outside the `Sessions` folder; `false` leaves `Preferences` alone |
 | `preserve_crashed` | `true` | If an app crashes (fatal signal, coredump, or a non-zero exit) and its windows disappear, keep those windows in the saved session until the app is opened again or you close it normally |
 | `quit_browsers_on_shutdown` | `true` | Hold a logind delay lock and, when any reboot or poweroff starts, ask Chromium-family browsers to quit cleanly (bounded by logind's `InhibitDelayMaxSec`) |
 | `skip_classes` | `[]` | Window classes never saved (full-match regexes) |
@@ -547,13 +574,15 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 * **Scrolling column widths** — hyprscrolling column widths are not in IPC.
 * **First time on a new dock / display** — no saved layout yet; arrange once,
   then autosave remembers it for next time.
-* **Browsers** need their own session restore (Chrome: *Continue where you
-  left off*). Chromium-family windows are matched by their tabs, read from
-  the browser's session files; Firefox-family windows by title. An encrypted
-  Chromium session file cannot be read; those windows fall back to the
-  last-used profile and title matching. After a clean
-  exit the plugin restores Chrome's pre-logout session so windows the logout
-  close dropped are not lost; turn that off with `restore_chromium_session`.
+* **Browsers** reopen their own tabs. Chromium-family windows are restored by
+  Chrome itself from `--restore-last-session` (no On startup setting needed),
+  and matched by their tabs, read from the browser's session files;
+  Firefox-family windows come back through the browser's own session restore
+  and are matched by title. An encrypted Chromium session file cannot be read;
+  those windows fall back to the last-used profile and title matching. Before
+  launch the plugin puts Chrome's pre-logout session back when it lists more
+  windows than Chrome's own file, so windows a logout close dropped are not
+  lost; turn that off with `restore_chromium_session`.
 * **Terminal scrollback** and arbitrary running processes are not preserved —
   only the shell's folder, an Atuin session (only if you installed the
   optional hook), known TUIs, and coding-agent conversations.
@@ -573,6 +602,23 @@ Log: `~/.local/state/omarchy/session-restore/session-restore.log`
 ---
 
 ## Recent changes
+
+### 1.5.3
+- Chrome windows now come back through Chrome's own restore first. Before a
+  profile launches, the saved session is installed whenever it lists more
+  windows than Chrome's own newest file, whatever way Chrome last exited
+  (Chrome's current files are backed up first, never edited or deleted).
+  Ctrl+Shift+T is only a fallback: it is sent when fewer Chrome windows are
+  open than were saved, no longer while Chrome's restored windows are merely
+  waiting to be paired with their saved windows. That was what made duplicate
+  windows on one restore (1.5.2 already closed the duplicates afterwards; now
+  they are not made).
+- The private session copy now survives a logout closing windows one by one: a
+  copy with fewer windows no longer replaces the larger one when the drop
+  happens in one burst at the end of the session
+  (`chrome_session_burst_seconds`).
+- The README no longer tells you to turn on *Continue where you left off*;
+  restore does not depend on it. New `chrome_clear_crash_flag` setting.
 
 ### 1.5.2
 - A restore no longer leaves a second copy of a Chrome window. When Chrome's

@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 # 2: Chromium windows carry their profile and tab list ("chrome"). 1 still loads.
 FORMAT = 3
 READ_FORMATS = (1, 2, 3)
@@ -88,7 +88,9 @@ DEFAULTS = {
     "browser_wait_seconds": 60,  # cap while waiting for late browser windows
     "browser_settle_seconds": 4,  # quiet period before reopening closed browser windows
     "browser_primary_wait_seconds": 15,  # wait for the first Chromium process before launching other profiles
-    "restore_chromium_session": True,  # after a clean exit, put back the pre-logout Chrome session
+    "restore_chromium_session": True,  # before launch, put back the saved Chrome session when it has more windows than Chrome's own
+    "chrome_session_burst_seconds": 60,  # window losses this close together (a logout closing windows) are not the state to restore
+    "chrome_clear_crash_flag": True,  # clear Chrome's "crashed" exit flag so its Restore bubble does not appear on top of ours
     "preserve_crashed": True,  # keep an app's windows in the session if it crashed instead of being closed
     "quit_browsers_on_shutdown": True,  # hold a logind delay lock; let Chromium quit cleanly on reboot/poweroff
     "terminal_wait_seconds": 10,
@@ -2542,6 +2544,18 @@ def leftover_claim_ids(group_profile, group_class, other_group_waiting, clients)
     return claim
 
 
+def chrome_windows_covered(live_titles, expected):
+    """True when Chrome has already opened as many real windows as were saved.
+
+    New Tab placeholders and the bare profile picker do not count. Windows
+    that are open but not yet paired with a saved window (Chrome writes its
+    session files a few seconds late) still count: pairing is only pending.
+    """
+    real = sum(1 for t in live_titles
+               if t and not is_ntp_like_title(t) and not is_bare_browser_title(t))
+    return expected > 0 and real >= expected
+
+
 def duplicate_reopens(reopened, live, placed, claimed=()):
     """Addresses among `reopened` that only repeat a window restore already placed.
 
@@ -3275,11 +3289,125 @@ def quit_chromium_browsers(sess, timeout=10, label="save (final)"):
     return status
 
 
-def copy_chromium_sessions(sess):
+def snss_window_count(path):
+    """Browser windows with tabs in one session file, or None if unreadable."""
+    try:
+        wins = parse_snss_file(path)
+    except (OSError, SnssError):
+        return None
+    return len([w for w in wins if w.get("type") == 0 and w.get("tabs")])
+
+
+def _sidecar_meta(side):
+    try:
+        with open(os.path.join(side, "meta.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_sidecar_meta(side, meta):
+    atomic_write(os.path.join(side, "meta.json"), json.dumps(meta, indent=1) + "\n", 0o600)
+
+
+def _drop_sidecar_peak(side):
+    for name in ("Session.peak", "Tabs.peak"):
+        try:
+            os.unlink(os.path.join(side, name))
+        except OSError:
+            pass
+
+
+def update_chrome_sidecar(side, session_src, tabs_src, now=None, burst=60):
+    """Store a profile's Chrome session as the private snapshot.
+
+    A logout closes Chrome's windows one after another, and a save during that
+    would replace the good snapshot with a smaller one. So when a new copy has
+    fewer windows than the one it replaces, the larger one is kept aside as the
+    "peak" for ``burst`` seconds. Restore uses the peak only when the drop
+    happened in one burst right before the session ended (see
+    ``pick_chrome_sidecar``); a window closed on purpose and followed by more
+    activity just becomes the new snapshot. Returns the two copied sizes.
+    """
+    now = time.time() if now is None else now
+    meta = _sidecar_meta(side)
+    peak = meta.get("peak") if isinstance(meta.get("peak"), dict) else None
+    session_dst, tabs_dst = os.path.join(side, "Session"), os.path.join(side, "Tabs")
+    new_n = snss_window_count(session_src)
+    cur_n = snss_window_count(session_dst) if os.path.exists(session_dst) else None
+    if peak:
+        expired = now - float(peak.get("shrunk_at") or 0) > burst
+        regrown = new_n is not None and new_n >= int(peak.get("windows") or 0)
+        if expired or regrown:
+            _drop_sidecar_peak(side)
+            peak = None
+    if (new_n is not None and cur_n is not None and new_n < cur_n
+            and (peak is None or cur_n > int(peak.get("windows") or 0))):
+        _copy_private(session_dst, os.path.join(side, "Session.peak"))
+        _copy_private(tabs_dst, os.path.join(side, "Tabs.peak"))
+        peak = {"windows": cur_n, "shrunk_at": now}
+    n1 = _copy_private(session_src, session_dst)
+    n2 = _copy_private(tabs_src, tabs_dst)
+    meta = {"cur": {"windows": new_n, "at": now}}
+    if peak:
+        meta["peak"] = peak
+    _write_sidecar_meta(side, meta)
+    return n1, n2
+
+
+def pick_chrome_sidecar(side, activity_at=None, burst=60):
+    """Which stored snapshot to install: (session_path, tabs_path, label, windows).
+
+    The latest copy, unless it is the end of a one-burst drop in window count
+    and the session ended right after it; then the copy from before the drop.
+    ``activity_at`` is when the plugin last wrote anything before it stopped.
+    """
+    session, tabs = os.path.join(side, "Session"), os.path.join(side, "Tabs")
+    meta = _sidecar_meta(side)
+    cur = meta.get("cur") if isinstance(meta.get("cur"), dict) else {}
+    peak = meta.get("peak") if isinstance(meta.get("peak"), dict) else None
+    cur_n = cur.get("windows")
+    if cur_n is None and os.path.exists(session):
+        cur_n = snss_window_count(session)
+    if peak and cur.get("at") is not None and activity_at is not None:
+        psession, ptabs = os.path.join(side, "Session.peak"), os.path.join(side, "Tabs.peak")
+        try:
+            more = int(peak.get("windows") or 0) > int(cur_n or 0)
+            one_burst = float(cur["at"]) - float(peak.get("shrunk_at") or 0) <= burst
+            ended = float(activity_at) - float(cur["at"]) <= burst
+        except (TypeError, ValueError):
+            more = one_burst = ended = False
+        if more and one_burst and ended and snss_header_ok(psession) and snss_header_ok(ptabs):
+            return psession, ptabs, "pre-drop", int(peak["windows"])
+    return session, tabs, "latest", cur_n
+
+
+def backup_chrome_sessions(user_data, profile, keep=3, now=None):
+    """Copy Chrome's current Session/Tabs files into our state dir. Returns the dir or None."""
+    src_dir = os.path.join(user_data, profile, "Sessions")
+    session_src, tabs_src = newest_snss(src_dir, "Session"), newest_snss(src_dir, "Tabs")
+    if not session_src and not tabs_src:
+        return None
+    base_dir = os.path.join(chrome_sidecar_dir(user_data, profile), "backup")
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() if now is None else now))
+    dest = os.path.join(base_dir, stamp)
+    for src, name in ((session_src, "Session"), (tabs_src, "Tabs")):
+        if src:
+            _copy_private(src, os.path.join(dest, name))
+    try:
+        for old in sorted(os.listdir(base_dir))[:-keep]:
+            shutil.rmtree(os.path.join(base_dir, old), ignore_errors=True)
+    except OSError:
+        pass
+    return dest
+
+
+def copy_chromium_sessions(sess, burst=60):
     """Copy each Chromium profile's current session next to our snapshot.
 
     Called when the window list changes and on the final pre-logout save.
-    The copy is what restore puts back after a clean exit.
+    The copy is what restore puts back before Chrome starts.
     """
     seen = set()
     for it in sess.get("items") or []:
@@ -3303,19 +3431,26 @@ def copy_chromium_sessions(sess):
             continue
         dest = chrome_sidecar_dir(ud, prof)
         try:
-            n1 = _copy_private(session_src, os.path.join(dest, "Session"))
-            n2 = _copy_private(tabs_src, os.path.join(dest, "Tabs"))
+            n1, n2 = update_chrome_sidecar(dest, session_src, tabs_src, burst=burst)
         except OSError as e:
             log(f"save: chrome session snapshot failed for profile {prof}: {e}")
             continue
         log(f"save: chrome session snapshot profile={prof} session_bytes={n1} tabs_bytes={n2}")
 
 
-def install_chromium_session(user_data, profile, running=False, enabled=True):
-    """Install the pre-logout session as Chromium's newest session files.
+def install_chromium_session(user_data, profile, running=False, enabled=True,
+                             activity_at=None, burst=60):
+    """Put the saved session in place as Chromium's newest session files.
 
-    Returns (installed, reason). Does nothing when Chrome crashed (its own
-    file still has every window) or when that profile is already running.
+    Returns (installed, reason). Never runs while that profile's browser is
+    up. The saved copy is installed when it lists more windows than Chrome's
+    own newest file, whatever way Chrome last exited (a crash or kill that
+    happened after some windows closed leaves a short file too). When the
+    counts are equal, or one cannot be read, it is installed after a normal
+    or session-end exit and left alone after a crash. Chrome's current files
+    are copied into our state dir first and are never deleted; the saved
+    copy goes in as a newer-stamped pair, and Chrome then restores every
+    window itself with ``--restore-last-session``.
     """
     if not enabled:
         return False, "disabled"
@@ -3324,17 +3459,27 @@ def install_chromium_session(user_data, profile, running=False, enabled=True):
     if running:
         return False, "already-running"
     kind = chromium_exit_kind(user_data, profile)
-    # Crashed: Chrome's own file still lists every window. Anything else
-    # (Normal, SessionEnded, unreadable) has usually dropped all but the last.
-    if kind == "crashed":
-        return False, "crashed-exit"
-    if kind is None:
-        return False, "exit-unknown"
-    src = chrome_sidecar_dir(user_data, profile)
-    session_src, tabs_src = os.path.join(src, "Session"), os.path.join(src, "Tabs")
+    side = chrome_sidecar_dir(user_data, profile)
+    session_src, tabs_src, label, snap_n = pick_chrome_sidecar(side, activity_at, burst)
     if not (snss_header_ok(session_src) and snss_header_ok(tabs_src)):
-        return False, "no-snapshot"
+        return False, {"crashed": "crashed-exit", None: "exit-unknown"}.get(kind, "no-snapshot")
     dest_dir = os.path.join(user_data, profile, "Sessions")
+    own = newest_snss(dest_dir, "Session")
+    own_n = snss_window_count(own) if own else 0
+    if snap_n is not None and own_n is not None:
+        if snap_n < own_n:
+            return False, "chrome-has-more"
+        if snap_n == own_n and kind in ("crashed", None):
+            return False, "crashed-exit" if kind == "crashed" else "exit-unknown"
+    elif kind == "crashed":
+        return False, "crashed-exit"
+    elif kind is None:
+        return False, "exit-unknown"
+    try:
+        backup = backup_chrome_sessions(user_data, profile)
+    except OSError as e:
+        backup = None
+        log(f"restore: could not back up chrome's current session for profile {profile}: {e}")
     try:
         os.makedirs(dest_dir, mode=0o700, exist_ok=True)
         names = os.listdir(dest_dir)
@@ -3354,17 +3499,21 @@ def install_chromium_session(user_data, profile, running=False, enabled=True):
     except OSError as e:
         log(f"restore: chrome session install failed for profile {profile}: {e}")
         return False, "install-failed"
-    log(f"restore: installed chrome session snapshot for profile {profile} (stamp {stamp})")
+    log(f"restore: installed chrome session snapshot for profile {profile} (stamp {stamp}): "
+        f"{snap_n if snap_n is not None else '?'} windows ({label} copy) over Chrome's own "
+        f"{own_n if own_n is not None else '?'}, last exit {kind or 'unknown'}"
+        f"{'; previous files backed up' if backup else ''}")
     return True, "installed"
 
 
-def preinstall_chromium_sessions(sess, enabled=True):
+def preinstall_chromium_sessions(sess, enabled=True, cfg=None):
     """Install every profile snapshot before any Chromium process is started.
 
     Profiles of one browser share a user-data directory. Copying a second
     profile's Session files after the process is already up races with
     Chromium and can drop tabs or crash the browser (SIGTRAP).
     """
+    cfg = cfg if cfg is not None else {}
     results = []
     seen_running = set()
     released = set()
@@ -3388,19 +3537,25 @@ def preinstall_chromium_sessions(sess, enabled=True):
             log(f"restore: chrome profile {prof} session snapshot: already-running")
             results.append((ud, prof, False, "already-running"))
             continue
+        try:
+            activity_at = os.stat(SESSION).st_mtime
+        except OSError:
+            activity_at = None
         ok, why = install_chromium_session(
-            ud, prof, running=False, enabled=enabled)
+            ud, prof, running=False, enabled=enabled, activity_at=activity_at,
+            burst=int(cfg.get("chrome_session_burst_seconds", 60)))
         log(f"restore: chrome profile {prof} session snapshot: {why}")
         results.append((ud, prof, ok, why))
         # The session to restore is decided above (Chrome's own file after a
         # crash). Restore relaunches it with --restore-last-session, so
         # Chrome's "didn't shut down correctly" Restore bubble would only add
         # a duplicate window. Clear the flag while no browser is running.
-        flag = mark_chromium_profile_clean(ud, prof)
+        flag = (mark_chromium_profile_clean(ud, prof)
+                if cfg.get("chrome_clear_crash_flag", True) else "disabled")
         if flag == "cleared":
             log(f"restore: chrome profile {prof}: cleared the crashed-exit flag "
                 "(no second restore bubble)")
-        elif flag not in ("clean", "missing"):
+        elif flag not in ("clean", "missing", "disabled"):
             log(f"restore: chrome profile {prof}: crashed-exit flag left as is ({flag})")
     return results
 
@@ -4924,7 +5079,7 @@ def save(final=False, reason="manual"):
             if final:
                 atomic_write(FREEZE, str(time.time() + 120), 0o600)
                 try:
-                    copy_chromium_sessions(old)
+                    copy_chromium_sessions(old, burst=int(cfg.get("chrome_session_burst_seconds", 60)))
                 except Exception as e:
                     log(f"save: chrome session snapshot failed: {e!r}")
             return 0
@@ -4954,7 +5109,7 @@ def save(final=False, reason="manual"):
         # logout closes the windows one by one.
         if final or not same:
             try:
-                copy_chromium_sessions(sess)
+                copy_chromium_sessions(sess, burst=int(cfg.get("chrome_session_burst_seconds", 60)))
             except Exception as e:
                 log(f"save: chrome session snapshot failed: {e!r}")
         # Before Omarchy's window-close-all / reboot, ask Chromium to quit so
@@ -4965,7 +5120,7 @@ def save(final=False, reason="manual"):
                 status = quit_chromium_browsers(sess, timeout=10)
                 log(f"save (final): chromium graceful quit: {status}")
                 try:
-                    copy_chromium_sessions(sess)
+                    copy_chromium_sessions(sess, burst=int(cfg.get("chrome_session_burst_seconds", 60)))
                     log("save (final): re-snapshotted chromium sessions after quit")
                 except Exception as e:
                     log(f"save (final): post-quit chrome session snapshot failed: {e!r}")
@@ -6453,6 +6608,10 @@ class Restorer:
                         continue
                     if not g.get("remaining"):
                         continue
+                    # Chrome's own restore is the main path: when it has opened
+                    # every saved window, the rest is only pairing.
+                    if self._chrome_count_covers_saved(g):
+                        continue
                     # Never reopen within min_reopen_gap of this profile's first
                     # window — Chrome's own --restore-last-session is still working.
                     first_at = g.get("first_window_at")
@@ -6494,6 +6653,34 @@ class Restorer:
             self._close_duplicate_reopens()
         except Exception as e:
             log(f"restore: duplicate check failed: {e!r}")
+
+    def _chrome_count_covers_saved(self, g):
+        """Chrome's own restore already opened every saved window of this class.
+
+        --restore-last-session is the main path. Ctrl+Shift+T is only for
+        windows Chrome did not bring back, which shows as fewer open windows
+        than were saved. Windows that are open but unpaired are just waiting
+        for their session file; reopening then would make duplicates.
+        """
+        cls = (g.get("class") or "").lower()
+        expected = 0
+        for it in (getattr(self, "sess", None) or {}).get("items") or []:
+            if it.get("kind") == "browser" and (it.get("class") or "").lower() == cls:
+                expected += len(it.get("windows") or [])
+        titles = []
+        for c in self.clients():
+            if (c.get("class") or c.get("initialClass") or "").lower() != cls:
+                continue
+            if self._is_profile_picker(c):
+                continue
+            titles.append(c.get("title") or "")
+        covered = chrome_windows_covered(titles, expected)
+        if covered and not g.get("count_noted"):
+            g["count_noted"] = True
+            log(f"restore: chrome has {len(titles)} windows open for {expected} saved "
+                f"(class={g.get('class')} profile={g.get('profile') or '-'}); "
+                "waiting for them to pair, not reopening")
+        return covered
 
     def _close_duplicate_reopens(self):
         """Close windows our Ctrl+Shift+T opened that only repeat a window already restored.
@@ -6798,7 +6985,7 @@ class Restorer:
             log(f"restore: workspace layouts: {e!r}")
         try:
             preinstall_chromium_sessions(
-                sess, enabled=self.cfg.get("restore_chromium_session", True))
+                sess, enabled=self.cfg.get("restore_chromium_session", True), cfg=self.cfg)
         except Exception as e:
             log(f"restore: chrome session preinstall: {e!r}")
         items = ordered_items(sess)
